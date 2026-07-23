@@ -1,0 +1,199 @@
+"""YOLOv3-based weapon detector built on top of OpenCV's DNN module.
+
+This replaces ~10 near-duplicate copies of the same detection loop that used
+to be scattered across the repository (``app.py``, ``app_6_10_22.py``,
+``app_11_10_22.py``, ``weapon_detection.py``, ``st_app.py`` ...). Those
+scripts shared the same set of bugs, all fixed here:
+
+* Bounding boxes were scaled using a hard-coded ``width = height = 512``
+  instead of the *actual* frame dimensions, which produced boxes in
+  completely wrong locations for any frame that wasn't exactly 512x512.
+* ``cv2.dnn.NMSBoxes`` return type differs across OpenCV versions (a list of
+  Python ints vs. a ``(N, 1)`` numpy array); several scripts did
+  ``if indexes == 0`` which is *always* ambiguous/false and never actually
+  detected anything.
+* No confidence/NMS thresholds were configurable, and models were reloaded
+  from disk on every run with no validation, silently crashing with a cryptic
+  OpenCV error if the weights file was missing.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+class ModelLoadError(RuntimeError):
+    """Raised when the YOLO weights/config files can't be found or loaded."""
+
+
+@dataclass(frozen=True)
+class Detection:
+    """A single detected object in a frame, in absolute pixel coordinates."""
+
+    label: str
+    confidence: float
+    box: Tuple[int, int, int, int]  # x, y, w, h
+
+    @property
+    def x1y1x2y2(self) -> Tuple[int, int, int, int]:
+        x, y, w, h = self.box
+        return x, y, x + w, y + h
+
+
+class WeaponDetector:
+    """Thin, robust wrapper around a Darknet YOLOv3 model loaded via OpenCV.
+
+    Parameters mirror :class:`weapon_detector.config.AppConfig` so the class
+    can be constructed either directly or via ``WeaponDetector.from_config``.
+    """
+
+    def __init__(
+        self,
+        weights_path: str,
+        config_path: str,
+        classes: Sequence[str],
+        input_size: int = 416,
+        confidence_threshold: float = 0.5,
+        nms_threshold: float = 0.4,
+        use_cuda: bool = True,
+    ) -> None:
+        self.classes = list(classes)
+        self.input_size = input_size
+        self.confidence_threshold = confidence_threshold
+        self.nms_threshold = nms_threshold
+        self.net = self._load_network(weights_path, config_path, use_cuda)
+        self.output_layers = self.net.getUnconnectedOutLayersNames()
+        rng = np.random.default_rng(42)
+        self.colors = rng.integers(0, 255, size=(len(self.classes), 3)).tolist()
+
+    @classmethod
+    def from_config(cls, cfg) -> "WeaponDetector":
+        return cls(
+            weights_path=cfg.weights_path,
+            config_path=cfg.config_path,
+            classes=cfg.classes,
+            input_size=cfg.input_size,
+            confidence_threshold=cfg.confidence_threshold,
+            nms_threshold=cfg.nms_threshold,
+            use_cuda=cfg.use_cuda,
+        )
+
+    @staticmethod
+    def _load_network(weights_path: str, config_path: str, use_cuda: bool):
+        weights_file = Path(weights_path)
+        config_file = Path(config_path)
+
+        if not config_file.exists():
+            raise ModelLoadError(
+                f"YOLO config file not found: {config_file}. It should ship "
+                "with the repository (yolov3_testing.cfg)."
+            )
+        if not weights_file.exists():
+            raise ModelLoadError(
+                f"YOLO weights file not found: {weights_file}.\n"
+                "Weights are not committed to the repo because of their size. "
+                "Run `python download_weights.py` first, or place your own "
+                "trained `.weights` file at this path."
+            )
+
+        net = cv2.dnn.readNet(str(weights_file), str(config_file))
+
+        cuda_available = False
+        if use_cuda:
+            try:
+                # Most pip-installed `opencv-python` wheels are built without
+                # CUDA support; setPreferableBackend() alone won't fail, but
+                # net.forward() will raise later. getCudaEnabledDeviceCount()
+                # tells us up-front whether CUDA is actually usable.
+                cuda_available = cv2.cuda.getCudaEnabledDeviceCount() > 0
+            except (AttributeError, cv2.error):
+                cuda_available = False
+
+        if cuda_available:
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_CUDA)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CUDA)
+            logger.info("Using CUDA backend for inference.")
+        else:
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            if use_cuda:
+                logger.info("CUDA not available in this OpenCV build; using CPU backend.")
+            else:
+                logger.info("Using CPU backend for inference.")
+
+        return net
+
+    def detect(self, frame: np.ndarray) -> List[Detection]:
+        """Run detection on a single BGR frame and return post-NMS detections."""
+        if frame is None or frame.size == 0:
+            return []
+
+        height, width = frame.shape[:2]
+
+        blob = cv2.dnn.blobFromImage(
+            frame,
+            scalefactor=1 / 255.0,
+            size=(self.input_size, self.input_size),
+            mean=(0, 0, 0),
+            swapRB=True,
+            crop=False,
+        )
+        self.net.setInput(blob)
+        outputs = self.net.forward(self.output_layers)
+
+        boxes: List[List[int]] = []
+        confidences: List[float] = []
+        class_ids: List[int] = []
+
+        for output in outputs:
+            # Guard against NaN/Inf coming out of malformed/partially-trained
+            # weights, which used to crash downstream int() casts silently.
+            output = np.nan_to_num(output, copy=False, posinf=0.0, neginf=0.0)
+            scores = output[:, 5:]
+            best_class_ids = np.argmax(scores, axis=1)
+            best_confidences = scores[np.arange(len(scores)), best_class_ids]
+
+            keep = best_confidences > self.confidence_threshold
+            for detection, class_id, confidence in zip(
+                output[keep], best_class_ids[keep], best_confidences[keep]
+            ):
+                center_x, center_y, w, h = detection[0:4]
+                # Coordinates from YOLO are normalized to [0, 1]; scale by the
+                # *real* frame size (this was the main bug in the legacy code).
+                center_x, w = center_x * width, w * width
+                center_y, h = center_y * height, h * height
+
+                x = int(center_x - w / 2)
+                y = int(center_y - h / 2)
+
+                boxes.append([x, y, int(w), int(h)])
+                confidences.append(float(confidence))
+                class_ids.append(int(class_id))
+
+        detections: List[Detection] = []
+        if boxes:
+            indices = cv2.dnn.NMSBoxes(
+                boxes, confidences, self.confidence_threshold, self.nms_threshold
+            )
+            for i in np.array(indices).flatten():
+                label = self.classes[class_ids[i]] if class_ids[i] < len(self.classes) else "Unknown"
+                detections.append(
+                    Detection(label=label, confidence=confidences[i], box=tuple(boxes[i]))
+                )
+
+        return detections
+
+    def color_for(self, label: str) -> Tuple[int, int, int]:
+        try:
+            idx = self.classes.index(label)
+        except ValueError:
+            idx = 0
+        return tuple(self.colors[idx % len(self.colors)])
