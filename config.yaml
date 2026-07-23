@@ -27,6 +27,15 @@ snapshot_dir: data/snapshots
 log_path: data/logs/detections.csv
 consecutive_frames_to_confirm: 2
 
+# --- CCTV event clip recording ---
+# When enabled, saves a short .mp4 clip (pre-roll + post-roll around the
+# moment of detection) per alert, in addition to the single JPEG snapshot.
+# Useful for CCTV-style video evidence review.
+record_clips: false
+clip_dir: data/clips
+clip_pre_seconds: 3.0
+clip_post_seconds: 5.0
+
 # --- Notifications ---
 # Toggle each channel here; the actual credentials/recipients for email & SMS
 # come from environment variables (see .env.example) and are never stored in

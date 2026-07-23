@@ -25,10 +25,61 @@ import numpy as np
 from .alerts import AlertManager
 from .detector import Detection, WeaponDetector
 from .overlay import FPSMeter, draw_detections, draw_hud
+from .recording import ClipRecorder, estimate_fps
 from .tracker import StreakConfirmer
 from .video_stream import VideoStream
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ConnectionTestResult:
+    ok: bool
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    error: Optional[str] = None
+    preview_frame: Optional[np.ndarray] = None
+
+
+def check_camera_connection(source: str, timeout: float = 6.0) -> ConnectionTestResult:
+    """Try to open a camera/CCTV source and grab one frame, with a hard timeout.
+
+    ``cv2.VideoCapture.open()`` can hang for a long time (well past any
+    sane UI timeout) against an unreachable RTSP host, so the actual
+    connect-and-read happens on a background thread that we simply stop
+    waiting on if it doesn't finish in time - handy for a "Test connection"
+    button when wiring up a new CCTV camera.
+    """
+    result_holder: Dict[str, ConnectionTestResult] = {}
+
+    def _worker():
+        cap = None
+        try:
+            cap = cv2.VideoCapture(source)
+            if not cap.isOpened():
+                result_holder["result"] = ConnectionTestResult(ok=False, error="Could not open source.")
+                return
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                result_holder["result"] = ConnectionTestResult(ok=False, error="Opened, but no frame could be read.")
+                return
+            h, w = frame.shape[:2]
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+            result_holder["result"] = ConnectionTestResult(ok=True, width=w, height=h, fps=fps, preview_frame=frame)
+        except Exception as exc:  # Broad: many possible backend/codec/network failures.
+            result_holder["result"] = ConnectionTestResult(ok=False, error=str(exc))
+        finally:
+            if cap is not None:
+                cap.release()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+
+    if "result" in result_holder:
+        return result_holder["result"]
+    return ConnectionTestResult(ok=False, error=f"Timed out after {timeout:.0f}s - check the address/credentials/network.")
 
 
 def build_rtsp_url(
@@ -68,6 +119,7 @@ class CameraState:
     last_frame: Optional[np.ndarray] = None
     last_detections: List[Detection] = field(default_factory=list)
     last_alert_at: Optional[str] = None
+    last_clip_path: Optional[str] = None
     error: Optional[str] = None
 
 
@@ -87,6 +139,10 @@ class CameraWorker:
         consecutive_frames_to_confirm: int = 2,
         queue_size: int = 4,
         on_frame: Optional[FrameCallback] = None,
+        record_clips: bool = False,
+        clip_dir: str = "data/clips",
+        clip_pre_seconds: float = 3.0,
+        clip_post_seconds: float = 5.0,
     ) -> None:
         self.camera = camera
         self.detector = detector
@@ -98,6 +154,12 @@ class CameraWorker:
         self.confirmer = StreakConfirmer(consecutive_frames_to_confirm)
         self.fps_meter = FPSMeter()
         self.state = CameraState(name=camera.name)
+
+        self.recorder: Optional[ClipRecorder] = (
+            ClipRecorder(output_dir=clip_dir, pre_seconds=clip_pre_seconds, post_seconds=clip_post_seconds)
+            if record_clips
+            else None
+        )
 
         self._queue_size = queue_size
         self._stream: Optional[VideoStream] = None
@@ -116,6 +178,8 @@ class CameraWorker:
             self._stream.stop()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        if self.recorder is not None:
+            self.recorder.close()
 
     def _run(self) -> None:
         frame_idx = 0
@@ -127,6 +191,8 @@ class CameraWorker:
                 self.state.connected = True
                 self.state.error = None
                 logger.info("Camera '%s' connected (%s).", self.camera.name, self.camera.source)
+                if self.recorder is not None:
+                    self.recorder.set_fps_estimate(estimate_fps(self._stream.fps, 0, fallback=self.recorder.fps_estimate))
             except IOError as exc:
                 self.state.connected = False
                 self.state.error = str(exc)
@@ -156,8 +222,15 @@ class CameraWorker:
                     if alert_info:
                         alert_active_until = time.time() + 2.5
                         self.state.last_alert_at = alert_info["timestamp"]
+                    if self.recorder is not None:
+                        clip_path = self.recorder.trigger(self.camera.name)
+                        if clip_path:
+                            self.state.last_clip_path = clip_path
 
                 draw_hud(frame, self.fps_meter.tick(), time.time() < alert_active_until, show_fps=True)
+
+                if self.recorder is not None:
+                    self.recorder.add_frame(frame)
 
                 self.state.fps = self.fps_meter.fps
                 self.state.last_frame = frame
@@ -199,6 +272,10 @@ class MultiCameraManager:
             process_every_n_frames=cfg.process_every_n_frames,
             consecutive_frames_to_confirm=cfg.consecutive_frames_to_confirm,
             queue_size=cfg.queue_size,
+            record_clips=cfg.record_clips,
+            clip_dir=cfg.clip_dir,
+            clip_pre_seconds=cfg.clip_pre_seconds,
+            clip_post_seconds=cfg.clip_post_seconds,
         )
 
     def start(self) -> "MultiCameraManager":

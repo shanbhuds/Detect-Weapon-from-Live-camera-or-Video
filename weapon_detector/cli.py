@@ -24,6 +24,7 @@ from .alerts import AlertManager
 from .config import load_config
 from .detector import ModelLoadError, WeaponDetector
 from .overlay import FPSMeter, draw_detections, draw_hud
+from .recording import ClipRecorder, estimate_fps
 from .tracker import StreakConfirmer
 from .video_stream import VideoStream
 
@@ -45,6 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resize-width", dest="resize_width", type=int, default=None)
     parser.add_argument("--no-sound", dest="enable_sound_alert", action="store_false", default=None)
     parser.add_argument("--no-snapshots", dest="save_snapshots", action="store_false", default=None)
+    parser.add_argument("--record-clips", dest="record_clips", action="store_true", default=None)
     parser.add_argument("--no-display", action="store_true", help="Run headless (no OpenCV window).")
     parser.add_argument("--cpu", dest="use_cuda", action="store_false", default=None)
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -67,6 +69,7 @@ def main(argv=None) -> int:
         "resize_width": args.resize_width,
         "enable_sound_alert": args.enable_sound_alert,
         "save_snapshots": args.save_snapshots,
+        "record_clips": args.record_clips,
         "use_cuda": args.use_cuda,
     }
     cfg = load_config(args.config, overrides)
@@ -90,6 +93,15 @@ def main(argv=None) -> int:
 
     logger.info("Video source opened: %s (%sx%s @ ~%.1f FPS)", cfg.source, *stream.frame_size, stream.fps)
     logger.info("Press 'q' to quit, 's' to save a manual snapshot, 'p' to pause.")
+
+    recorder = None
+    if cfg.record_clips:
+        recorder = ClipRecorder(
+            output_dir=cfg.clip_dir,
+            pre_seconds=cfg.clip_pre_seconds,
+            post_seconds=cfg.clip_post_seconds,
+        )
+        recorder.set_fps_estimate(estimate_fps(stream.fps, 0, fallback=recorder.fps_estimate))
 
     frame_idx = 0
     paused = False
@@ -121,8 +133,14 @@ def main(argv=None) -> int:
                     alert_info = alerts.notify(frame, detections, camera_name=camera_name)
                     if alert_info:
                         alert_active_until = time.time() + 2.5
+                    if recorder is not None:
+                        recorder.trigger(camera_name)
 
                 draw_hud(frame, fps_meter.tick(), time.time() < alert_active_until, cfg.show_fps)
+
+                if recorder is not None:
+                    recorder.add_frame(frame)
+
                 last_frame = frame
 
             if not args.no_display:
@@ -142,6 +160,8 @@ def main(argv=None) -> int:
         logger.info("Interrupted by user.")
     finally:
         stream.stop()
+        if recorder is not None:
+            recorder.close()
         cv2.destroyAllWindows()
 
     return 0

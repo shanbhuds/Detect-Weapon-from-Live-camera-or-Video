@@ -1,7 +1,7 @@
 """Real-time weapon detection web app (Streamlit).
 
 Consolidates ``web_app.py``, ``web_app_without_box.py``, ``st_app.py`` and
-``web_stu.py`` into a single working dashboard with four modes:
+``web_stu.py`` into a single working dashboard with five modes:
 
 1. **Live camera** - true real-time detection streamed straight from the
    viewer's browser webcam via ``streamlit-webrtc`` (WebRTC), so it also
@@ -9,8 +9,11 @@ Consolidates ``web_app.py``, ``web_app_without_box.py``, ``st_app.py`` and
    and not just on the machine running the server.
 2. **Smart cameras (multi)** - server-side monitoring of any number of
    RTSP/ONVIF/IP cameras defined in ``config.yaml``, tiled into a live grid.
-3. **Video upload** - frame-by-frame detection over an uploaded file.
-4. **Image upload** - single-frame detection for quick spot checks.
+3. **Manage cameras** - a UI for adding/testing CCTV cameras (RTSP URL
+   builder, "test connection" before saving, ONVIF network discovery)
+   without hand-editing YAML.
+4. **Video upload** - frame-by-frame detection over an uploaded file.
+5. **Image upload** - single-frame detection for quick spot checks.
 
 Email / SMS / alarm notifications (see ``.env.example``) fire automatically
 from every mode whenever a weapon is confirmed.
@@ -31,12 +34,14 @@ import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
+import yaml
 
 from weapon_detector.alerts import AlertManager
-from weapon_detector.cameras import MultiCameraManager
-from weapon_detector.config import load_config
+from weapon_detector.cameras import MultiCameraManager, build_rtsp_url, check_camera_connection
+from weapon_detector.config import DEFAULT_CONFIG_PATH, load_config
 from weapon_detector.detector import ModelLoadError, WeaponDetector
 from weapon_detector.notifications import AlarmNotifier, EmailNotifier, NotificationCenter, SmsNotifier
+from weapon_detector.onvif_discovery import discover_onvif_devices
 from weapon_detector.overlay import FPSMeter, draw_detections, draw_hud
 from weapon_detector.tracker import StreakConfirmer
 
@@ -77,7 +82,9 @@ def get_multi_camera_manager(_detector, _alerts, _cfg):
 def sidebar_controls():
     st.sidebar.title("⚙️ Settings")
     mode = st.sidebar.radio(
-        "Mode", ["Live camera", "Smart cameras (multi)", "Upload video", "Upload image"], index=0
+        "Mode",
+        ["Live camera", "Smart cameras (multi)", "Manage cameras", "Upload video", "Upload image"],
+        index=0,
     )
     confidence = st.sidebar.slider("Confidence threshold", 0.05, 0.95, 0.5, 0.05)
     nms = st.sidebar.slider("NMS (overlap) threshold", 0.05, 0.95, 0.4, 0.05)
@@ -275,6 +282,126 @@ def run_multi_camera(detector, cfg, alerts: AlertManager):
         st.rerun()
 
 
+def _load_raw_yaml(path: Path) -> dict:
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    return {}
+
+
+def save_cameras_to_yaml(cameras: list, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """Persist the `cameras:` list into config.yaml, preserving every other key."""
+    data = _load_raw_yaml(config_path)
+    data["cameras"] = cameras
+    with open(config_path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(data, fh, sort_keys=False, default_flow_style=False)
+
+
+def run_manage_cameras(cfg):
+    st.caption(
+        "Add, test, and save CCTV/IP cameras here instead of hand-editing `config.yaml`. "
+        "Changes take effect the next time cameras are (re)started."
+    )
+
+    st.subheader("📷 Configured cameras")
+    cameras = cfg.camera_list() if cfg.cameras else []
+    if not cameras:
+        st.info("No cameras configured yet (falling back to the single `source` in config.yaml).")
+    else:
+        for cam in cameras:
+            col1, col2 = st.columns([4, 1])
+            with col1:
+                st.write(f"**{cam['name']}** — `{cam['source']}`" + (f" · {cam['location']}" if cam["location"] else ""))
+            with col2:
+                if st.button("Test", key=f"test_{cam['name']}"):
+                    with st.spinner(f"Connecting to {cam['name']}..."):
+                        result = check_camera_connection(cam["source"])
+                    if result.ok:
+                        st.success(f"✅ {result.width}x{result.height} @ {result.fps:.1f} FPS")
+                    else:
+                        st.error(f"❌ {result.error}")
+        if st.button("🗑️ Remove all cameras", type="secondary"):
+            save_cameras_to_yaml([], DEFAULT_CONFIG_PATH)
+            st.cache_resource.clear()
+            st.rerun()
+
+    st.markdown("---")
+    st.subheader("➕ Add a camera")
+
+    add_mode = st.radio("How do you want to specify the source?", ["RTSP URL builder", "Raw source string"], horizontal=True)
+    with st.form("add_camera_form"):
+        name = st.text_input("Camera name", placeholder="Front Entrance")
+        location = st.text_input("Location (optional)", placeholder="Main entrance")
+
+        if add_mode == "RTSP URL builder":
+            col1, col2 = st.columns(2)
+            host = col1.text_input("Camera IP / hostname", placeholder="192.168.1.50")
+            port = col2.number_input("RTSP port", value=554, min_value=1, max_value=65535)
+            col3, col4 = st.columns(2)
+            username = col3.text_input("Username", value="admin")
+            password = col4.text_input("Password", type="password")
+            path = st.text_input(
+                "Stream path",
+                value="/Streaming/Channels/101",
+                help="See cameras.yaml.example for common paths by brand (Hikvision, Dahua, Reolink, ONVIF).",
+            )
+            source = build_rtsp_url(host, username, password, int(port), path) if host else ""
+            if host:
+                st.code(source.split("@")[-1] if "@" in source else source, language=None)
+        else:
+            source = st.text_input(
+                "Source",
+                placeholder="rtsp://user:pass@192.168.1.50:554/stream1, an HTTP MJPEG URL, or a USB index like 0",
+            )
+
+        test_clicked = st.form_submit_button("Test connection")
+        save_clicked = st.form_submit_button("Save camera", type="primary")
+
+        if test_clicked and source:
+            with st.spinner("Connecting..."):
+                result = check_camera_connection(source)
+            if result.ok:
+                st.success(f"✅ Connected: {result.width}x{result.height} @ {result.fps:.1f} FPS")
+                if result.preview_frame is not None:
+                    st.image(cv2.cvtColor(result.preview_frame, cv2.COLOR_BGR2RGB), channels="RGB", width=320)
+            else:
+                st.error(f"❌ {result.error}")
+
+        if save_clicked:
+            if not name or not source:
+                st.error("Both a camera name and a source are required.")
+            else:
+                updated = cameras + [{"name": name, "source": source, "location": location, "enabled": True}]
+                save_cameras_to_yaml(updated, DEFAULT_CONFIG_PATH)
+                st.cache_resource.clear()
+                st.success(f"Saved '{name}'. Switch to 'Smart cameras (multi)' to start watching it.")
+                st.rerun()
+
+    st.markdown("---")
+    st.subheader("🔍 Discover ONVIF cameras on this network")
+    st.caption(
+        "Only finds cameras reachable via UDP multicast from wherever this app is running "
+        "(typically only works on-prem / on the camera's LAN, not from most cloud servers)."
+    )
+    discover_timeout = st.slider("Scan duration (seconds)", 2, 15, 5)
+    if st.button("Scan network"):
+        with st.spinner(f"Scanning for {discover_timeout}s..."):
+            devices = discover_onvif_devices(timeout=discover_timeout)
+        if not devices:
+            st.warning("No ONVIF devices responded. See `discover_cameras.py` for troubleshooting tips.")
+        else:
+            st.success(f"Found {len(devices)} device(s):")
+            st.dataframe(
+                pd.DataFrame([{"IP": d.ip, "Device service": d.device_service_url or ""} for d in devices]),
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.caption(
+                "Use the RTSP URL builder above with each IP to add it as a camera "
+                "(check the camera's admin page or cameras.yaml.example for its exact stream path)."
+            )
+
+
 def main():
     st.markdown(
         "<h1 style='text-align: center;'>🛡️ Real-Time Weapon Detection System</h1>",
@@ -305,6 +432,8 @@ def main():
         run_live_camera(detector, cfg, alerts)
     elif mode == "Smart cameras (multi)":
         run_multi_camera(detector, cfg, alerts)
+    elif mode == "Manage cameras":
+        run_manage_cameras(cfg)
     elif mode == "Upload video":
         run_video_upload(detector, cfg, alerts)
     else:

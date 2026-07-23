@@ -6,8 +6,10 @@ models/*.weights
 # Runtime-generated data
 data/snapshots/*
 data/logs/*
+data/clips/*
 !data/snapshots/.gitkeep
 !data/logs/.gitkeep
+!data/clips/.gitkeep
 
 # Secrets - never commit real credentials (SMTP/Twilio/LLM API keys etc.)
 .env

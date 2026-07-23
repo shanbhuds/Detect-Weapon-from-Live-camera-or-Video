@@ -5,7 +5,13 @@ import numpy as np
 import pytest
 
 from weapon_detector.alerts import AlertManager
-from weapon_detector.cameras import CameraConfig, CameraWorker, MultiCameraManager, build_rtsp_url
+from weapon_detector.cameras import (
+    CameraConfig,
+    CameraWorker,
+    MultiCameraManager,
+    build_rtsp_url,
+    check_camera_connection,
+)
 from weapon_detector.config import load_config
 from weapon_detector.detector import WeaponDetector
 
@@ -68,6 +74,45 @@ def test_camera_worker_connects_and_updates_state(alerts):
         worker.stop()
 
 
+class DetectorThatAlwaysFindsAWeapon:
+    """Forces every frame to be a detection, so alert/clip-recording logic
+    in CameraWorker gets exercised deterministically."""
+
+    def detect(self, frame):
+        from weapon_detector.detector import Detection
+
+        return [Detection(label="Weapon", confidence=0.99, box=(1, 1, 10, 10))]
+
+    def color_for(self, label):
+        return (0, 0, 255)
+
+
+@requires_sample
+def test_camera_worker_records_a_clip_on_confirmed_alert(tmp_path, alerts):
+    camera = CameraConfig(name="Recorded Cam", source=str(SAMPLE_VIDEO))
+    worker = CameraWorker(
+        camera,
+        DetectorThatAlwaysFindsAWeapon(),
+        alerts,
+        resize_width=320,
+        consecutive_frames_to_confirm=1,
+        record_clips=True,
+        clip_dir=str(tmp_path / "clips"),
+        clip_pre_seconds=0.5,
+        clip_post_seconds=0.5,
+    )
+    worker.start()
+    try:
+        for _ in range(50):
+            if worker.state.last_clip_path is not None:
+                break
+            time.sleep(0.1)
+        assert worker.state.last_clip_path is not None
+        assert Path(worker.state.last_clip_path).exists()
+    finally:
+        worker.stop()
+
+
 def test_camera_worker_reports_error_for_invalid_source(alerts):
     camera = CameraConfig(name="Broken Cam", source="definitely_not_a_real_file.mp4")
     worker = CameraWorker(camera, StubDetector(), alerts)
@@ -122,6 +167,20 @@ def test_shared_detector_is_thread_safe_across_camera_workers(alerts):
             assert worker._thread.is_alive(), f"{name}'s worker thread died (see stderr for a traceback)"
     finally:
         manager.stop()
+
+
+@requires_sample
+def test_camera_connection_succeeds_for_a_valid_source():
+    result = check_camera_connection(str(SAMPLE_VIDEO), timeout=5.0)
+    assert result.ok is True
+    assert result.width > 0 and result.height > 0
+    assert result.preview_frame is not None
+
+
+def test_camera_connection_fails_fast_for_a_missing_file():
+    result = check_camera_connection("this_file_definitely_does_not_exist.mp4", timeout=5.0)
+    assert result.ok is False
+    assert result.error
 
 
 def test_multi_camera_manager_skips_disabled_cameras(alerts):
