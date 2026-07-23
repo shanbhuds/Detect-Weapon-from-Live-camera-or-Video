@@ -22,7 +22,8 @@ import imutils
 
 from .alerts import AlertManager
 from .config import load_config
-from .detector import ModelLoadError, WeaponDetector
+from .detector import ModelLoadError, ObjectDetector, WeaponDetector
+from .incidents import IncidentEngine
 from .overlay import FPSMeter, draw_detections, draw_hud
 from .recording import ClipRecorder, estimate_fps
 from .tracker import StreakConfirmer
@@ -85,6 +86,23 @@ def main(argv=None) -> int:
     confirmer = StreakConfirmer(cfg.consecutive_frames_to_confirm)
     fps_meter = FPSMeter()
 
+    incident_engine = IncidentEngine.from_zone_dicts(cfg.zones) if cfg.zones else None
+    object_detector = None
+    if incident_engine is not None:
+        try:
+            object_detector = ObjectDetector.from_config(cfg)
+            logger.info(
+                "Zone-based use cases active: %s",
+                ", ".join(sorted({z.label for z in incident_engine.zones})),
+            )
+        except ModelLoadError as exc:
+            logger.warning(
+                "Zones configured but object detector unavailable (%s); zone-based use cases "
+                "will be skipped. Run `python download_weights.py --object-detector`.",
+                exc,
+            )
+            incident_engine = None
+
     try:
         stream = VideoStream(source=cfg.source, queue_size=cfg.queue_size).start()
     except IOError as exc:
@@ -135,6 +153,20 @@ def main(argv=None) -> int:
                         alert_active_until = time.time() + 2.5
                     if recorder is not None:
                         recorder.trigger(camera_name)
+
+                if incident_engine is not None and object_detector is not None:
+                    incident_engine.draw_zones(frame)
+                    if frame_idx % max(1, cfg.process_every_n_frames) == 0:
+                        object_detections = object_detector.detect_classes(frame, incident_engine.watched_classes)
+                        for incident in incident_engine.evaluate(object_detections, frame.shape[1], frame.shape[0]):
+                            draw_detections(frame, incident.detections, object_detector)
+                            alert_info = alerts.notify(
+                                frame, incident.detections, camera_name=camera_name, incident_type=incident.label
+                            )
+                            if alert_info:
+                                alert_active_until = time.time() + 2.5
+                            if recorder is not None:
+                                recorder.trigger(camera_name)
 
                 draw_hud(frame, fps_meter.tick(), time.time() < alert_active_until, cfg.show_fps)
 

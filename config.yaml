@@ -11,6 +11,48 @@ confidence_threshold: 0.5
 nms_threshold: 0.4
 use_cuda: true
 
+# --- General-purpose object detector (person/car/truck/...) ---
+# Only loaded if at least one zone (see `zones:` / per-camera `zones:` below)
+# is configured. Get it with `python download_weights.py --object-detector`.
+object_weights_path: models/yolov3-tiny.weights
+object_config_path: models/yolov3-tiny.cfg
+object_classes_path: models/coco.names
+object_confidence_threshold: 0.5
+object_nms_threshold: 0.4
+
+# --- Zone-based incident use cases ---
+# Powers "all the other use cases": illegal parking, restricted-area
+# intrusion/loitering, overcrowding, or anything custom - each is just a
+# polygon (normalized 0-1 coordinates) + object class(es) + a rule:
+#   mode: "dwell" - triggers once the object has been continuously present
+#                   for `dwell_seconds` (parking, loitering, intrusion)
+#   mode: "count" - triggers once at least `count_threshold` objects are
+#                   present at once (overcrowding, queue length)
+# Used directly here in single-camera mode; for multi-camera mode, put
+# `zones:` under each entry in `cameras:` below instead (see
+# cameras.yaml.example) so each camera can watch for different things.
+# Easiest way to set these up: Streamlit dashboard -> "Manage cameras".
+zones: []
+# zones:
+#   - name: "No-Parking Zone"
+#     use_case: "illegal_parking"
+#     polygon: [[0.05, 0.4], [0.95, 0.4], [0.95, 0.95], [0.05, 0.95]]
+#     classes: ["car", "truck", "bus", "motorbike"]
+#     mode: "dwell"
+#     dwell_seconds: 20.0
+#   - name: "Staff-Only Area"
+#     use_case: "restricted_area"
+#     polygon: [[0.6, 0.0], [1.0, 0.0], [1.0, 0.5], [0.6, 0.5]]
+#     classes: ["person"]
+#     mode: "dwell"
+#     dwell_seconds: 3.0
+#   - name: "Lobby Capacity"
+#     use_case: "overcrowding"
+#     polygon: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+#     classes: ["person"]
+#     mode: "count"
+#     count_threshold: 10
+
 # --- Video source ---
 # "0" = default webcam. Use a file path, RTSP URL, or another camera index.
 source: "0"
