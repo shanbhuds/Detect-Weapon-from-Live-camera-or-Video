@@ -1,0 +1,23 @@
+# Model weights are downloaded separately (see download_weights.py) because
+# of GitHub's file-size limits; never commit them.
+models/*.weights
+*.weights
+
+# Runtime-generated data
+data/snapshots/*
+data/logs/*
+!data/snapshots/.gitkeep
+!data/logs/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

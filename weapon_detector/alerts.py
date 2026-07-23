@@ -1,0 +1,134 @@
+"""Alerting: non-blocking sound alarms, snapshots and a structured event log.
+
+The legacy scripts called ``os.system(sound)`` directly inside the detection
+loop. That blocks the whole video loop until the audio player process exits,
+freezing the "real-time" feed for the duration of the alert, and it fires on
+*every single frame* a weapon appears in (multiple alerts per second).
+
+:class:`AlertManager` fixes both problems: audio playback runs on a
+background thread, and a cooldown timer guarantees at most one alert per
+``cooldown_seconds`` regardless of how many frames trigger a detection.
+"""
+
+from __future__ import annotations
+
+import csv
+import logging
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable, Optional
+
+import cv2
+
+from .detector import Detection
+
+logger = logging.getLogger(__name__)
+
+
+class AlertManager:
+    def __init__(
+        self,
+        sound_path: Optional[str] = None,
+        enable_sound: bool = True,
+        cooldown_seconds: float = 8.0,
+        save_snapshots: bool = True,
+        snapshot_dir: str = "data/snapshots",
+        log_path: str = "data/logs/detections.csv",
+    ) -> None:
+        self.sound_path = sound_path
+        self.enable_sound = enable_sound and bool(sound_path) and Path(str(sound_path)).exists()
+        self.cooldown_seconds = cooldown_seconds
+        self.save_snapshots = save_snapshots
+        self.snapshot_dir = Path(snapshot_dir)
+        self.log_path = Path(log_path)
+
+        self._last_alert_at = 0.0
+        self._lock = threading.Lock()
+
+        if self.save_snapshots:
+            self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.log_path.exists():
+            with open(self.log_path, "w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerow(
+                    ["timestamp", "label", "confidence", "box", "snapshot"]
+                )
+
+    @classmethod
+    def from_config(cls, cfg) -> "AlertManager":
+        return cls(
+            sound_path=cfg.sound_path,
+            enable_sound=cfg.enable_sound_alert,
+            cooldown_seconds=cfg.alert_cooldown_seconds,
+            save_snapshots=cfg.save_snapshots,
+            snapshot_dir=cfg.snapshot_dir,
+            log_path=cfg.log_path,
+        )
+
+    def _cooldown_elapsed(self) -> bool:
+        return (time.time() - self._last_alert_at) >= self.cooldown_seconds
+
+    def _play_sound_async(self) -> None:
+        def _worker():
+            try:
+                from playsound import playsound
+
+                playsound(self.sound_path)
+            except Exception as exc:  # pragma: no cover - depends on audio HW
+                logger.debug("Sound alert skipped (%s).", exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def notify(self, frame, detections: Iterable[Detection]) -> Optional[dict]:
+        """Handle a batch of detections for one frame.
+
+        Returns a dict describing the alert that was raised, or ``None`` if
+        the alert is still within its cooldown window (i.e. suppressed).
+        """
+        detections = list(detections)
+        if not detections:
+            return None
+
+        with self._lock:
+            if not self._cooldown_elapsed():
+                return None
+            self._last_alert_at = time.time()
+
+        top = max(detections, key=lambda d: d.confidence)
+        timestamp = datetime.now()
+        snapshot_path = ""
+
+        if self.save_snapshots and frame is not None:
+            filename = f"{timestamp.strftime('%Y%m%d_%H%M%S_%f')}_{top.label}.jpg"
+            snapshot_path = str(self.snapshot_dir / filename)
+            cv2.imwrite(snapshot_path, frame)
+
+        self._append_log(timestamp, detections, snapshot_path)
+
+        if self.enable_sound:
+            self._play_sound_async()
+
+        logger.warning(
+            "ALERT: %d detection(s), top=%s (%.0f%%)",
+            len(detections),
+            top.label,
+            top.confidence * 100,
+        )
+        return {
+            "timestamp": timestamp.isoformat(),
+            "count": len(detections),
+            "top_label": top.label,
+            "top_confidence": top.confidence,
+            "snapshot": snapshot_path,
+        }
+
+    def _append_log(self, timestamp, detections, snapshot_path: str) -> None:
+        with open(self.log_path, "a", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            for det in detections:
+                writer.writerow(
+                    [timestamp.isoformat(), det.label, f"{det.confidence:.4f}", det.box, snapshot_path]
+                )

@@ -1,0 +1,32 @@
+# Default runtime configuration for the real-time weapon detector.
+# Every field here maps 1:1 to weapon_detector.config.AppConfig and can also
+# be overridden from the CLI (see `python -m weapon_detector.cli --help`).
+
+# --- Model ---
+weights_path: models/yolov3_training_2000.weights
+config_path: yolov3_testing.cfg
+classes: ["Weapon"]
+input_size: 416
+confidence_threshold: 0.5
+nms_threshold: 0.4
+use_cuda: true
+
+# --- Video source ---
+# "0" = default webcam. Use a file path, RTSP URL, or another camera index.
+source: "0"
+resize_width: 640
+process_every_n_frames: 1
+queue_size: 4
+
+# --- Alerting ---
+enable_sound_alert: true
+sound_path: assets/Police.mp3
+alert_cooldown_seconds: 8.0
+save_snapshots: true
+snapshot_dir: data/snapshots
+log_path: data/logs/detections.csv
+consecutive_frames_to_confirm: 2
+
+# --- Display ---
+show_fps: true
+window_name: "Real-Time Weapon Detection"
