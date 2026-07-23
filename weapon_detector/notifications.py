@@ -277,12 +277,18 @@ class NotificationCenter:
             "alarm": self.alarm.is_configured,
         }
 
-    def notify(self, camera_name: str, summary: str, snapshot_path: Optional[str] = None) -> None:
-        subject = f"\U0001F6A8 Weapon Alert - {camera_name}"
+    def notify(
+        self,
+        camera_name: str,
+        summary: str,
+        snapshot_path: Optional[str] = None,
+        incident_type: str = "Weapon Detected",
+    ) -> None:
+        subject = f"\U0001F6A8 {incident_type} - {camera_name}"
         self.email.send(subject=subject, body=summary, attachment_path=snapshot_path)
         self.sms.send(body=f"{subject}\n{summary}")
         self.alarm.trigger(
-            {"event": "weapon_detected", "camera": camera_name, "message": summary}
+            {"event": incident_type, "camera": camera_name, "message": summary}
         )
 
     def send_test_alert(self, camera_name: str = "Test Camera") -> dict:
@@ -290,11 +296,11 @@ class NotificationCenter:
 
         Used by the 'Send test alert' button in the Streamlit dashboard so
         operators can verify their email/SMS/alarm setup without needing an
-        actual weapon in front of a camera.
+        actual incident in front of a camera.
         """
         message = (
-            f"This is a TEST alert from the weapon detection system for '{camera_name}'. "
-            "No real threat was detected. If you received this, notifications are working."
+            f"This is a TEST alert from the CCTV incident detection system for '{camera_name}'. "
+            "No real incident occurred. If you received this, notifications are working."
         )
-        self.notify(camera_name, message, snapshot_path=None)
+        self.notify(camera_name, message, snapshot_path=None, incident_type="Test Alert")
         return self.status()

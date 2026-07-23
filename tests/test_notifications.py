@@ -94,3 +94,19 @@ class TestNotificationCenter:
         )
         center.notify("Camera 1", "Test summary")
         center.send_test_alert("Camera 1")
+
+    def test_notify_carries_incident_type_into_the_alarm_payload(self):
+        triggered = {}
+
+        class RecordingAlarm(AlarmNotifier):
+            def trigger(self, payload):
+                triggered.update(payload)
+
+        center = NotificationCenter(
+            email=EmailNotifier.from_env(False),
+            sms=SmsNotifier.from_env(False),
+            alarm=RecordingAlarm(enabled=True, webhook_url="https://example.com/hook"),
+        )
+        center.notify("Lot 2", "A car has been parked illegally.", incident_type="Illegal Parking")
+        assert triggered["event"] == "Illegal Parking"
+        assert triggered["camera"] == "Lot 2"
