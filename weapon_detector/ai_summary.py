@@ -40,15 +40,16 @@ def severity_for(confidence: float) -> str:
 
 
 def _template_summary(
-    camera_name: str, detections: Iterable[Detection], timestamp: datetime
+    camera_name: str, detections: Iterable[Detection], timestamp: datetime, incident_type: str
 ) -> str:
     detections = list(detections)
     top = max(detections, key=lambda d: d.confidence)
     labels = sorted({d.label for d in detections})
     plural = "s" if len(detections) != 1 else ""
+    noun = "object" if incident_type != "Weapon Detected" else "weapon"
 
     return (
-        f"[{severity_for(top.confidence)}] {len(detections)} weapon{plural} "
+        f"[{severity_for(top.confidence)}] {incident_type}: {len(detections)} {noun}{plural} "
         f"detected on camera '{camera_name}' at {timestamp.strftime('%Y-%m-%d %H:%M:%S')}. "
         f"Type(s): {', '.join(labels)}. Highest confidence: {top.confidence * 100:.0f}%. "
         "Please review the attached snapshot and verify with live footage before "
@@ -56,13 +57,15 @@ def _template_summary(
     )
 
 
-def _llm_prompt(camera_name: str, detections: Iterable[Detection], timestamp: datetime) -> str:
+def _llm_prompt(
+    camera_name: str, detections: Iterable[Detection], timestamp: datetime, incident_type: str
+) -> str:
     detections = list(detections)
     details = "; ".join(f"{d.label} at {d.confidence * 100:.0f}% confidence" for d in detections)
     return (
         "You are a security operations assistant. Write a concise (2-3 sentence), "
         "calm, professional incident alert for a human security guard based on this "
-        f"automated weapon-detection event. Camera: '{camera_name}'. Time: "
+        f"automated CCTV event of type '{incident_type}'. Camera: '{camera_name}'. Time: "
         f"{timestamp.isoformat()}. Detections: {details}. Do not speculate beyond the "
         "data given, and end with a reminder to visually verify before acting."
     )
@@ -112,8 +115,14 @@ def generate_incident_summary(
     detections: Iterable[Detection],
     timestamp: Optional[datetime] = None,
     use_ai: bool = True,
+    incident_type: str = "Weapon Detected",
 ) -> str:
     """Return a human-readable summary of a detection event for alerts.
+
+    ``incident_type`` labels *what kind* of incident this is (e.g. "Weapon
+    Detected", "Illegal Parking", "Restricted Area Intrusion",
+    "Overcrowding") so the same alerting pipeline can carry any use case, not
+    just weapon detection.
 
     Tries an LLM first (if configured and ``use_ai`` is true), always falling
     back to the deterministic template so notifications never fail or go out
@@ -124,11 +133,11 @@ def generate_incident_summary(
     if not detections:
         return ""
 
-    template = _template_summary(camera_name, detections, timestamp)
+    template = _template_summary(camera_name, detections, timestamp, incident_type)
     if not use_ai:
         return template
 
-    prompt = _llm_prompt(camera_name, detections, timestamp)
+    prompt = _llm_prompt(camera_name, detections, timestamp, incident_type)
     for backend in (_try_openai, _try_anthropic):
         summary = backend(prompt)
         if summary:

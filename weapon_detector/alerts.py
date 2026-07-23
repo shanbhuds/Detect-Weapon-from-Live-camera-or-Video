@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Dict, Iterable, Optional, Tuple
 
 import cv2
 
@@ -50,7 +50,10 @@ class AlertManager:
         self.notifications = notifications
         self.ai_incident_summary = ai_incident_summary
 
-        self._last_alert_at = 0.0
+        # Cooldowns are tracked per (camera, incident_type) so, e.g., an
+        # "Illegal Parking" alert on one camera can never suppress a
+        # "Weapon Detected" alert on the same or another camera.
+        self._last_alert_at: Dict[Tuple[str, str], float] = {}
         self._lock = threading.Lock()
 
         if self.save_snapshots:
@@ -60,7 +63,7 @@ class AlertManager:
         if not self.log_path.exists():
             with open(self.log_path, "w", newline="", encoding="utf-8") as fh:
                 csv.writer(fh).writerow(
-                    ["timestamp", "camera", "label", "confidence", "box", "snapshot"]
+                    ["timestamp", "camera", "incident_type", "label", "confidence", "box", "snapshot"]
                 )
 
     @classmethod
@@ -76,8 +79,8 @@ class AlertManager:
             ai_incident_summary=cfg.ai_incident_summary,
         )
 
-    def _cooldown_elapsed(self) -> bool:
-        return (time.time() - self._last_alert_at) >= self.cooldown_seconds
+    def _cooldown_elapsed(self, key: Tuple[str, str]) -> bool:
+        return (time.time() - self._last_alert_at.get(key, 0.0)) >= self.cooldown_seconds
 
     def _play_sound_async(self) -> None:
         def _worker():
@@ -91,23 +94,37 @@ class AlertManager:
         threading.Thread(target=_worker, daemon=True).start()
 
     def notify(
-        self, frame, detections: Iterable[Detection], camera_name: str = "Camera 1"
+        self,
+        frame,
+        detections: Iterable[Detection],
+        camera_name: str = "Camera 1",
+        incident_type: str = "Weapon Detected",
     ) -> Optional[dict]:
         """Handle a batch of detections for one frame.
 
+        ``incident_type`` labels what kind of incident this is - "Weapon
+        Detected" (the default), "Illegal Parking", "Restricted Area
+        Intrusion", "Overcrowding", or any custom zone-rule label from
+        :mod:`weapon_detector.incidents`. This one alerting pipeline (cooldown,
+        snapshot, clip trigger, CSV log, notifications, AI summary) is shared
+        by every use case; only the label and detections change.
+
         Saves a snapshot + log entry and fans the event out to every
         configured notification channel (email/SMS/alarm). Returns a dict
-        describing the alert that was raised, or ``None`` if the alert is
-        still within its cooldown window (i.e. suppressed).
+        describing the alert that was raised, or ``None`` if this
+        (camera, incident_type) pair is still within its cooldown window -
+        cooldowns are independent per incident type, so e.g. an ongoing
+        "Illegal Parking" alert can never suppress a "Weapon Detected" one.
         """
         detections = list(detections)
         if not detections:
             return None
 
+        cooldown_key = (camera_name, incident_type)
         with self._lock:
-            if not self._cooldown_elapsed():
+            if not self._cooldown_elapsed(cooldown_key):
                 return None
-            self._last_alert_at = time.time()
+            self._last_alert_at[cooldown_key] = time.time()
 
         top = max(detections, key=lambda d: d.confidence)
         timestamp = datetime.now()
@@ -118,23 +135,24 @@ class AlertManager:
             snapshot_path = str(self.snapshot_dir / filename)
             cv2.imwrite(snapshot_path, frame)
 
-        self._append_log(timestamp, camera_name, detections, snapshot_path)
+        self._append_log(timestamp, camera_name, incident_type, detections, snapshot_path)
 
         if self.enable_sound:
             self._play_sound_async()
 
         summary = generate_incident_summary(
-            camera_name, detections, timestamp, use_ai=self.ai_incident_summary
+            camera_name, detections, timestamp, use_ai=self.ai_incident_summary, incident_type=incident_type
         )
         if self.notifications is not None:
             try:
-                self.notifications.notify(camera_name, summary, snapshot_path or None)
+                self.notifications.notify(camera_name, summary, snapshot_path or None, incident_type=incident_type)
             except Exception as exc:  # Notifications must never break detection.
                 logger.error("Failed to dispatch notifications: %s", exc)
 
         logger.warning(
-            "ALERT [%s]: %d detection(s), top=%s (%.0f%%)",
+            "ALERT [%s / %s]: %d detection(s), top=%s (%.0f%%)",
             camera_name,
+            incident_type,
             len(detections),
             top.label,
             top.confidence * 100,
@@ -142,6 +160,7 @@ class AlertManager:
         return {
             "timestamp": timestamp.isoformat(),
             "camera": camera_name,
+            "incident_type": incident_type,
             "count": len(detections),
             "top_label": top.label,
             "top_confidence": top.confidence,
@@ -149,7 +168,9 @@ class AlertManager:
             "summary": summary,
         }
 
-    def _append_log(self, timestamp, camera_name: str, detections, snapshot_path: str) -> None:
+    def _append_log(
+        self, timestamp, camera_name: str, incident_type: str, detections, snapshot_path: str
+    ) -> None:
         with open(self.log_path, "a", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             for det in detections:
@@ -157,6 +178,7 @@ class AlertManager:
                     [
                         timestamp.isoformat(),
                         camera_name,
+                        incident_type,
                         det.label,
                         f"{det.confidence:.4f}",
                         det.box,
