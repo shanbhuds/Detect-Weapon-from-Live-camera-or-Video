@@ -78,6 +78,7 @@ def main(argv=None) -> int:
         return 1
 
     alerts = AlertManager.from_config(cfg)
+    camera_name = cfg.camera_list()[0]["name"]
     confirmer = StreakConfirmer(cfg.consecutive_frames_to_confirm)
     fps_meter = FPSMeter()
 
@@ -117,7 +118,7 @@ def main(argv=None) -> int:
                 if confirmed:
                     # Snapshot/log the frame *with* boxes burned in so the
                     # saved evidence is self-explanatory.
-                    alert_info = alerts.notify(frame, detections)
+                    alert_info = alerts.notify(frame, detections, camera_name=camera_name)
                     if alert_info:
                         alert_active_until = time.time() + 2.5
 

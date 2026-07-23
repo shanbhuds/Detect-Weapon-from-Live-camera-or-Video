@@ -27,6 +27,35 @@ snapshot_dir: data/snapshots
 log_path: data/logs/detections.csv
 consecutive_frames_to_confirm: 2
 
+# --- Notifications ---
+# Toggle each channel here; the actual credentials/recipients for email & SMS
+# come from environment variables (see .env.example) and are never stored in
+# this file. AI-written incident summaries are used automatically if
+# OPENAI_API_KEY / ANTHROPIC_API_KEY is set, otherwise a built-in template is
+# used (fully offline, no config needed).
+enable_email_alert: false
+email_to: [] # e.g. ["security-team@example.com", "manager@example.com"]
+enable_sms_alert: false
+sms_to: [] # e.g. ["+15551234567"]
+enable_alarm_trigger: false
+alarm_webhook_url: "" # e.g. a Home Assistant / IFTTT / smart-siren webhook
+alarm_mqtt_topic: "" # e.g. "home/security/siren"
+ai_incident_summary: true
+
+# --- Smart / IP cameras ("smart camera integration") ---
+# Add one entry per camera to monitor several feeds at once with
+# `python multi_camera_app.py` or the "Smart cameras (multi)" mode in the
+# Streamlit dashboard. Leave empty to fall back to the single `source` above.
+# See cameras.yaml.example and README.md for RTSP URL formats per camera brand.
+cameras: []
+# cameras:
+#   - name: "Front Entrance"
+#     source: "rtsp://admin:password@192.168.1.50:554/stream1"
+#     location: "Main entrance"
+#   - name: "Parking Lot"
+#     source: "rtsp://admin:password@192.168.1.51:554/stream1"
+#     location: "Parking lot"
+
 # --- Display ---
 show_fps: true
 window_name: "Real-Time Weapon Detection"

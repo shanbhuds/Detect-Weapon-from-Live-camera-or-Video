@@ -1,0 +1,38 @@
+# Example multi-camera configuration. Copy the `cameras:` list below into
+# `config.yaml` (or point --config at a file that only contains this) to
+# monitor several smart/IP cameras at once with `python multi_camera_app.py`
+# or the "Smart cameras (multi)" mode in the Streamlit dashboard.
+#
+# `source` accepts:
+#   - An RTSP URL (most IP cameras / NVRs / ONVIF-compliant devices)
+#   - An HTTP MJPEG URL
+#   - A USB webcam index ("0", "1", ...)
+#   - A video file path (handy for testing without real hardware)
+#
+# Common RTSP path patterns by brand (replace host/credentials/channel):
+#   Hikvision : rtsp://user:pass@HOST:554/Streaming/Channels/101
+#   Dahua     : rtsp://user:pass@HOST:554/cam/realmonitor?channel=1&subtype=0
+#   Reolink   : rtsp://user:pass@HOST:554/h264Preview_01_main
+#   Generic ONVIF: check the camera's ONVIF Device Manager / web UI for its
+#                  exact RTSP path, or use `weapon_detector.cameras.build_rtsp_url(...)`.
+#
+# Tip: keep camera usernames/passwords out of this file if it's ever
+# committed anywhere shared - reference an environment variable instead by
+# building the source with build_rtsp_url() in a small script, or store this
+# file itself outside version control.
+
+cameras:
+  - name: "Front Entrance"
+    source: "rtsp://admin:password@192.168.1.50:554/Streaming/Channels/101"
+    location: "Main entrance"
+    enabled: true
+
+  - name: "Parking Lot"
+    source: "rtsp://admin:password@192.168.1.51:554/Streaming/Channels/101"
+    location: "Parking lot"
+    enabled: true
+
+  - name: "Demo (sample video)"
+    source: "sample_media/pistol.mp4"
+    location: "N/A - local test clip"
+    enabled: true

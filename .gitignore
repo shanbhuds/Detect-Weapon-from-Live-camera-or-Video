@@ -9,6 +9,9 @@ data/logs/*
 !data/snapshots/.gitkeep
 !data/logs/.gitkeep
 
+# Secrets - never commit real credentials (SMTP/Twilio/LLM API keys etc.)
+.env
+
 # Python
 __pycache__/
 *.pyc

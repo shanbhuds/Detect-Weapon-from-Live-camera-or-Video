@@ -1,0 +1,134 @@
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from weapon_detector.alerts import AlertManager
+from weapon_detector.cameras import CameraConfig, CameraWorker, MultiCameraManager, build_rtsp_url
+from weapon_detector.config import load_config
+from weapon_detector.detector import WeaponDetector
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_VIDEO = REPO_ROOT / "sample_media" / "pistol.mp4"
+SAMPLE_VIDEO_2 = REPO_ROOT / "sample_media" / "ak47.mp4"
+WEIGHTS_PATH = REPO_ROOT / "models" / "yolov3_training_2000.weights"
+requires_sample = pytest.mark.skipif(not SAMPLE_VIDEO.exists(), reason="Sample video not present.")
+requires_weights = pytest.mark.skipif(not WEIGHTS_PATH.exists(), reason="Model weights not downloaded.")
+
+
+class StubDetector:
+    """A zero-cost stand-in for WeaponDetector so camera-worker tests don't
+    need the real (~246MB) model weights."""
+
+    def detect(self, frame):
+        return []
+
+    def color_for(self, label):
+        return (0, 255, 0)
+
+
+@pytest.fixture
+def alerts(tmp_path):
+    return AlertManager(
+        sound_path=None,
+        enable_sound=False,
+        cooldown_seconds=1.0,
+        save_snapshots=False,
+        snapshot_dir=str(tmp_path / "snapshots"),
+        log_path=str(tmp_path / "logs" / "detections.csv"),
+    )
+
+
+def test_build_rtsp_url_without_credentials():
+    url = build_rtsp_url("192.168.1.50", path="/stream1")
+    assert url == "rtsp://192.168.1.50:554/stream1"
+
+
+def test_build_rtsp_url_escapes_special_characters_in_credentials():
+    url = build_rtsp_url("192.168.1.50", username="admin", password="p@ss:w/ord!", port=8554, path="ch1")
+    assert url.startswith("rtsp://admin:")
+    assert "192.168.1.50:8554/ch1" in url
+    assert "p@ss:w/ord!" not in url  # Must be percent-encoded, not embedded raw.
+
+
+@requires_sample
+def test_camera_worker_connects_and_updates_state(alerts):
+    camera = CameraConfig(name="Test Cam", source=str(SAMPLE_VIDEO))
+    worker = CameraWorker(camera, StubDetector(), alerts, resize_width=320)
+    worker.start()
+    try:
+        for _ in range(50):
+            if worker.state.last_frame is not None:
+                break
+            time.sleep(0.1)
+        assert worker.state.last_frame is not None
+        assert isinstance(worker.state.last_frame, np.ndarray)
+    finally:
+        worker.stop()
+
+
+def test_camera_worker_reports_error_for_invalid_source(alerts):
+    camera = CameraConfig(name="Broken Cam", source="definitely_not_a_real_file.mp4")
+    worker = CameraWorker(camera, StubDetector(), alerts)
+    worker.start()
+    try:
+        time.sleep(0.5)
+        assert worker.state.connected is False
+        assert worker.state.error is not None
+    finally:
+        worker.stop()
+
+
+@requires_sample
+def test_multi_camera_manager_builds_a_grid(alerts):
+    cameras = [
+        CameraConfig(name="Cam A", source=str(SAMPLE_VIDEO)),
+        CameraConfig(name="Cam B", source=str(SAMPLE_VIDEO)),
+    ]
+    manager = MultiCameraManager(cameras, StubDetector(), alerts, resize_width=320)
+    manager.start()
+    try:
+        for _ in range(50):
+            if all(s.last_frame is not None for s in manager.states().values()):
+                break
+            time.sleep(0.1)
+        grid = manager.build_grid(tile_width=160)
+        assert grid is not None
+        assert grid.ndim == 3
+    finally:
+        manager.stop()
+
+
+@requires_sample
+@requires_weights
+def test_shared_detector_is_thread_safe_across_camera_workers(alerts):
+    """Regression test: cv2.dnn.Net.forward() is not thread-safe. Sharing one
+    WeaponDetector across multiple camera workers (the whole point of
+    MultiCameraManager - one loaded model, many cameras) used to corrupt
+    detections and crash cv2.rectangle() with garbage box coordinates when
+    two cameras ran inference concurrently without a lock."""
+    cfg = load_config()
+    detector = WeaponDetector.from_config(cfg)
+    cameras = [
+        CameraConfig(name="Cam A", source=str(SAMPLE_VIDEO)),
+        CameraConfig(name="Cam B", source=str(SAMPLE_VIDEO_2)),
+    ]
+    manager = MultiCameraManager(cameras, detector, alerts, resize_width=320)
+    manager.start()
+    try:
+        time.sleep(6.0)  # Let both workers run inference concurrently for a while.
+        for name, worker in manager.workers.items():
+            assert worker._thread.is_alive(), f"{name}'s worker thread died (see stderr for a traceback)"
+    finally:
+        manager.stop()
+
+
+def test_multi_camera_manager_skips_disabled_cameras(alerts):
+    cameras = [
+        CameraConfig(name="Enabled Cam", source="0", enabled=True),
+        CameraConfig(name="Disabled Cam", source="0", enabled=False),
+    ]
+    manager = MultiCameraManager(cameras, StubDetector(), alerts)
+    assert list(manager.workers.keys()) == ["Enabled Cam"]
+    manager.stop()
