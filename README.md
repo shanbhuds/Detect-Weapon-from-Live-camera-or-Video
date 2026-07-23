@@ -1,10 +1,12 @@
 # Real-Time Weapon Detection
 
 A production-oriented, real-time weapon (gun/knife) detection system built on
-a custom-trained YOLOv3 model. It watches a live webcam, an RTSP/IP camera
-stream, or a recorded video file, draws bounding boxes around detected
-weapons, and raises a de-duplicated alert (sound + snapshot + logged event)
-when a weapon is confirmed across multiple consecutive frames.
+a custom-trained YOLOv3 model. It watches a live webcam, one or many
+RTSP/ONVIF **smart/IP cameras**, or a recorded video file, draws bounding
+boxes around detected weapons, and raises a de-duplicated alert — sound,
+**email**, **SMS**, and a **physical alarm/siren trigger** — with an
+AI-written incident summary, whenever a weapon is confirmed across multiple
+consecutive frames.
 
 This repository used to contain ~20 ad-hoc, overlapping prototype scripts
 (`app.py`, `app_6_10_22.py`, `weapon_detection.py`, `st_app.py`, ...) written
@@ -31,17 +33,29 @@ essentially never fired correctly and boxes were drawn in the wrong place:
 
 ```
 weapon_detector/
-  config.py      Typed AppConfig (YAML + CLI overrides), cross-platform paths
-  detector.py     YOLOv3 wrapper (cv2.dnn) — correct box scaling, NMS, CUDA auto-detect
-  video_stream.py Threaded, always-fresh-frame video/camera/RTSP reader
-  tracker.py      StreakConfirmer — requires N consecutive frames before alerting
-  alerts.py       Non-blocking sound alert (cooldown), snapshot saving, CSV event log
-  overlay.py      Bounding-box drawing, FPS meter, alert banner
-  cli.py          Real-time desktop app (OpenCV window)
-streamlit_app.py  Real-time web dashboard (live browser webcam, video/image upload)
-download_weights.py  One-time fetch of the trained .weights file
-config.yaml       Default runtime configuration
-tests/            pytest suite covering config, tracker, alerts, detector, video stream
+  config.py        Typed AppConfig (YAML + CLI overrides), cross-platform paths
+  detector.py       YOLOv3 wrapper (cv2.dnn) — correct box scaling, NMS, CUDA auto-detect,
+                    thread-safe (a shared model can serve multiple cameras concurrently)
+  video_stream.py   Threaded, always-fresh-frame video/camera/RTSP reader
+  tracker.py        StreakConfirmer — requires N consecutive frames before alerting
+  alerts.py         Cooldown de-duplication, snapshot saving, CSV event log, fans out to...
+  notifications.py  Email (SMTP), SMS (Twilio), and alarm (webhook/MQTT) channels —
+                    each non-blocking, independently optional, failure-isolated
+  ai_summary.py     Human-readable incident summary for alerts — offline template by
+                    default, upgraded to an LLM (OpenAI/Anthropic) if configured
+  cameras.py        Multi-camera ("smart camera") manager: one model, many RTSP/ONVIF/
+                    USB camera threads, auto-reconnect, live grid compositing
+  overlay.py        Bounding-box drawing, FPS meter, alert banner
+  cli.py            Real-time desktop app for a single camera (OpenCV window)
+multi_camera_app.py Real-time desktop app for many cameras at once (grid view)
+streamlit_app.py    Real-time web dashboard: live browser webcam, multi-camera grid,
+                    video/image upload, notification settings + test-alert button
+download_weights.py One-time fetch of the trained .weights file
+config.yaml         Default runtime configuration (cameras, thresholds, alert toggles)
+cameras.yaml.example  Example multi-camera / RTSP URL configuration
+.env.example        Every notification/AI secret this app understands
+tests/              pytest suite covering config, tracker, alerts, notifications,
+                    ai_summary, detector, cameras, video stream (43 tests)
 ```
 
 ## Quickstart
@@ -59,12 +73,68 @@ python -m weapon_detector.cli --source 0
 #     ...or against a video file
 python -m weapon_detector.cli --source sample_media/pistol.mp4
 
-# 3b. Or launch the web dashboard (live browser webcam + upload modes)
+# 3b. Or launch the web dashboard (live browser webcam, multi-camera grid, upload modes)
 streamlit run streamlit_app.py
+
+# 3c. Or monitor several smart/IP cameras at once (grid view)
+python multi_camera_app.py --config config.yaml
 ```
 
 Desktop app controls: `q` to quit, `p` to pause/resume, `s` to save a manual
 snapshot.
+
+## Smart camera integration
+
+Point the system at real IP/CCTV cameras instead of (or alongside) a webcam
+by adding them under `cameras:` in `config.yaml` — see
+[`cameras.yaml.example`](cameras.yaml.example) for the full format and common
+RTSP URL patterns (Hikvision, Dahua, Reolink, generic ONVIF):
+
+```yaml
+cameras:
+  - name: "Front Entrance"
+    source: "rtsp://admin:password@192.168.1.50:554/Streaming/Channels/101"
+    location: "Main entrance"
+  - name: "Parking Lot"
+    source: "rtsp://admin:password@192.168.1.51:554/Streaming/Channels/101"
+```
+
+Then run `python multi_camera_app.py` or pick **"Smart cameras (multi)"** in
+the Streamlit dashboard. A single loaded model serves every camera
+concurrently (each camera gets its own thread and auto-reconnects if the
+stream drops), and alerts are labeled with whichever camera saw the weapon.
+`weapon_detector.cameras.build_rtsp_url()` helps construct RTSP URLs without
+hand-rolling credential escaping.
+
+## Alerts: email, SMS, and a physical alarm
+
+Every alert channel is optional, independently toggled, and never blocks
+detection or crashes the app if misconfigured or unreachable:
+
+1. Copy `.env.example` to `.env` and fill in only the channels you want (on
+   Cursor Cloud Agents, set these under **Dashboard → Secrets** instead — see
+   `.env.example` for the full variable list). Credentials never live in
+   `config.yaml`, which is committed to git.
+2. Flip the matching toggle in `config.yaml` (`enable_email_alert`,
+   `enable_sms_alert`, `enable_alarm_trigger`) or in the Streamlit sidebar.
+3. Use **"Send test alert"** in the sidebar (or
+   `NotificationCenter.send_test_alert()`) to verify wiring before relying on
+   it — it fires a harmless test message on every configured channel.
+
+| Channel | Backend | Notes |
+|---|---|---|
+| Email | Any SMTP server (Gmail, Outlook, SES, self-hosted) | Snapshot image attached automatically |
+| SMS | [Twilio](https://www.twilio.com/) | Supports multiple recipients |
+| Alarm | HTTP webhook and/or MQTT publish | Wire to a smart plug, siren, relay, Home Assistant automation, IFTTT, ESPHome/Tasmota device, or anything else that accepts a callback |
+
+Each confirmed detection is also written through
+[`ai_summary.py`](weapon_detector/ai_summary.py) into a short, human-readable
+incident description (severity + camera + confidence + guidance to verify
+before acting) that's used as the email/SMS/webhook message body. This is a
+deterministic offline template by default; set `OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY` to have an LLM write a more natural version instead — it
+silently falls back to the template on any API error, so a flaky provider
+can never break alerting.
 
 ## Configuration
 
@@ -89,6 +159,13 @@ Key options:
   slower hardware.
 - `use_cuda` — automatically falls back to CPU if the OpenCV build/GPU
   doesn't support CUDA.
+- `enable_email_alert` / `enable_sms_alert` / `enable_alarm_trigger` — turn
+  each notification channel on (credentials come from the environment, see
+  above).
+- `cameras` — list of `{name, source, location}` for multi-camera monitoring;
+  falls back to the single `source` field when empty.
+- `ai_incident_summary` — write alert text with an LLM when configured,
+  otherwise use the built-in offline template.
 
 ## Model
 
@@ -109,13 +186,25 @@ python download_weights.py   # a few tests are skipped without this
 pytest -v
 ```
 
+43 tests cover config resolution, streak confirmation, alert cooldown/logging,
+notification channels (email/SMS/alarm — using mocked/local servers, never
+real credentials or network calls), AI-summary fallback behavior, the
+detector (including a regression test for the legacy box-scaling bug), the
+threaded video reader, and multi-camera concurrency (including a regression
+test ensuring a single shared model stays correct when driven by multiple
+camera threads at once — `cv2.dnn.Net` is not thread-safe by default, which
+is exactly the kind of bug that only shows up under real multi-camera load).
+
 ## Responsible use
 
 This is a decision-support tool, not an autonomous security system. Detection
 models can miss weapons (false negatives) and misfire on look-alike objects
 (false positives). Always keep a trained human in the loop before acting on
-an alert, and evaluate accuracy on footage representative of your real
-deployment (lighting, camera angle, distance) before relying on it.
+an alert — including alerts that trigger email/SMS/a physical siren — and
+evaluate accuracy on footage representative of your real deployment
+(lighting, camera angle, distance, camera brand/codec) before relying on it.
+Treat SMS/email recipients and any alarm webhook as part of your incident
+response process, not a replacement for it.
 
 ## Sample assets
 

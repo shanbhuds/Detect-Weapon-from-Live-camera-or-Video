@@ -11,11 +11,23 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Loads a local .env file (if present) into os.environ for convenience during
+# local development. On Cursor Cloud Agents / most PaaS deployments, secrets
+# are already injected as real environment variables, so this is a no-op
+# there. Never put real secrets in `.env` when it might get committed -
+# `.env` is gitignored for exactly this reason.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(REPO_ROOT / ".env")
+except ImportError:
+    pass
 
 
 @dataclass
@@ -44,12 +56,50 @@ class AppConfig:
     log_path: str = str(REPO_ROOT / "data" / "logs" / "detections.csv")
     consecutive_frames_to_confirm: int = 2  # Reduces false-positive flicker.
 
+    # --- Notifications ---
+    # Only non-secret settings live here (this file is committed to git).
+    # Credentials (SMTP_USERNAME/PASSWORD, TWILIO_*, etc.) are read straight
+    # from the environment by weapon_detector.notifications - see .env.example.
+    enable_email_alert: bool = False
+    email_to: List[str] = field(default_factory=list)
+    enable_sms_alert: bool = False
+    sms_to: List[str] = field(default_factory=list)
+    enable_alarm_trigger: bool = False
+    alarm_webhook_url: str = ""
+    alarm_mqtt_topic: str = ""
+    ai_incident_summary: bool = True  # Uses an LLM if configured, else a template.
+
+    # --- Multi-camera ("smart camera") support ---
+    # Each entry: {name, source, location, enabled}. When empty, the single
+    # `source` field above is used as the only camera.
+    cameras: List[Dict[str, Any]] = field(default_factory=list)
+
     # --- Display ---
     show_fps: bool = True
     window_name: str = "Real-Time Weapon Detection"
 
+    def camera_list(self) -> List[Dict[str, Any]]:
+        """Return the configured cameras, defaulting to the single `source`."""
+        if self.cameras:
+            return [
+                {
+                    "name": cam.get("name", f"Camera {i + 1}"),
+                    "source": cam["source"],
+                    "location": cam.get("location", ""),
+                    "enabled": cam.get("enabled", True),
+                }
+                for i, cam in enumerate(self.cameras)
+            ]
+        return [{"name": "Camera 1", "source": self.source, "location": "", "enabled": True}]
+
     def resolved(self) -> "AppConfig":
-        """Return a copy with all paths made absolute/expanded."""
+        """Return a copy with all paths made absolute/expanded.
+
+        Relative paths (as used throughout the default `config.yaml`) are
+        resolved against the repository root rather than the process's
+        current working directory, so the app behaves the same regardless of
+        where it's launched from.
+        """
         data = asdict(self)
         for key in (
             "weights_path",
@@ -58,19 +108,25 @@ class AppConfig:
             "snapshot_dir",
             "log_path",
         ):
-            data[key] = str(Path(os.path.expanduser(data[key])).resolve())
+            expanded = Path(os.path.expanduser(data[key]))
+            data[key] = str(expanded if expanded.is_absolute() else (REPO_ROOT / expanded).resolve())
         return AppConfig(**data)
+
+
+DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yaml"
 
 
 def load_config(path: Optional[str] = None, overrides: Optional[dict] = None) -> AppConfig:
     """Load configuration from a YAML file, then apply CLI/programmatic overrides.
 
-    Falls back to built-in defaults when no file is provided so the app works
-    out of the box with zero configuration.
+    If ``path`` is not given, ``config.yaml`` at the repo root is used when it
+    exists; otherwise built-in defaults apply so the app still works out of
+    the box with zero configuration.
     """
+    resolved_path = Path(path) if path else DEFAULT_CONFIG_PATH
     data: dict = {}
-    if path and Path(path).exists():
-        with open(path, "r", encoding="utf-8") as fh:
+    if resolved_path.exists():
+        with open(resolved_path, "r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
 
     if overrides:

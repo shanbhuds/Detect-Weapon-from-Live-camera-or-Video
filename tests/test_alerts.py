@@ -41,8 +41,9 @@ def test_first_detection_creates_snapshot_and_log_row(manager, blank_frame):
 
     with open(manager.log_path, newline="", encoding="utf-8") as fh:
         rows = list(csv.reader(fh))
-    assert rows[0] == ["timestamp", "label", "confidence", "box", "snapshot"]
-    assert rows[1][1] == "Weapon"
+    assert rows[0] == ["timestamp", "camera", "label", "confidence", "box", "snapshot"]
+    assert rows[1][1] == "Camera 1"
+    assert rows[1][2] == "Weapon"
 
 
 def test_cooldown_suppresses_rapid_repeat_alerts(manager, blank_frame):

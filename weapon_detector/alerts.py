@@ -22,7 +22,9 @@ from typing import Iterable, Optional
 
 import cv2
 
+from .ai_summary import generate_incident_summary
 from .detector import Detection
+from .notifications import NotificationCenter
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,8 @@ class AlertManager:
         save_snapshots: bool = True,
         snapshot_dir: str = "data/snapshots",
         log_path: str = "data/logs/detections.csv",
+        notifications: Optional[NotificationCenter] = None,
+        ai_incident_summary: bool = True,
     ) -> None:
         self.sound_path = sound_path
         self.enable_sound = enable_sound and bool(sound_path) and Path(str(sound_path)).exists()
@@ -43,6 +47,8 @@ class AlertManager:
         self.save_snapshots = save_snapshots
         self.snapshot_dir = Path(snapshot_dir)
         self.log_path = Path(log_path)
+        self.notifications = notifications
+        self.ai_incident_summary = ai_incident_summary
 
         self._last_alert_at = 0.0
         self._lock = threading.Lock()
@@ -54,11 +60,11 @@ class AlertManager:
         if not self.log_path.exists():
             with open(self.log_path, "w", newline="", encoding="utf-8") as fh:
                 csv.writer(fh).writerow(
-                    ["timestamp", "label", "confidence", "box", "snapshot"]
+                    ["timestamp", "camera", "label", "confidence", "box", "snapshot"]
                 )
 
     @classmethod
-    def from_config(cls, cfg) -> "AlertManager":
+    def from_config(cls, cfg, notifications: Optional[NotificationCenter] = None) -> "AlertManager":
         return cls(
             sound_path=cfg.sound_path,
             enable_sound=cfg.enable_sound_alert,
@@ -66,6 +72,8 @@ class AlertManager:
             save_snapshots=cfg.save_snapshots,
             snapshot_dir=cfg.snapshot_dir,
             log_path=cfg.log_path,
+            notifications=notifications if notifications is not None else NotificationCenter.from_config(cfg),
+            ai_incident_summary=cfg.ai_incident_summary,
         )
 
     def _cooldown_elapsed(self) -> bool:
@@ -82,11 +90,15 @@ class AlertManager:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def notify(self, frame, detections: Iterable[Detection]) -> Optional[dict]:
+    def notify(
+        self, frame, detections: Iterable[Detection], camera_name: str = "Camera 1"
+    ) -> Optional[dict]:
         """Handle a batch of detections for one frame.
 
-        Returns a dict describing the alert that was raised, or ``None`` if
-        the alert is still within its cooldown window (i.e. suppressed).
+        Saves a snapshot + log entry and fans the event out to every
+        configured notification channel (email/SMS/alarm). Returns a dict
+        describing the alert that was raised, or ``None`` if the alert is
+        still within its cooldown window (i.e. suppressed).
         """
         detections = list(detections)
         if not detections:
@@ -106,29 +118,48 @@ class AlertManager:
             snapshot_path = str(self.snapshot_dir / filename)
             cv2.imwrite(snapshot_path, frame)
 
-        self._append_log(timestamp, detections, snapshot_path)
+        self._append_log(timestamp, camera_name, detections, snapshot_path)
 
         if self.enable_sound:
             self._play_sound_async()
 
+        summary = generate_incident_summary(
+            camera_name, detections, timestamp, use_ai=self.ai_incident_summary
+        )
+        if self.notifications is not None:
+            try:
+                self.notifications.notify(camera_name, summary, snapshot_path or None)
+            except Exception as exc:  # Notifications must never break detection.
+                logger.error("Failed to dispatch notifications: %s", exc)
+
         logger.warning(
-            "ALERT: %d detection(s), top=%s (%.0f%%)",
+            "ALERT [%s]: %d detection(s), top=%s (%.0f%%)",
+            camera_name,
             len(detections),
             top.label,
             top.confidence * 100,
         )
         return {
             "timestamp": timestamp.isoformat(),
+            "camera": camera_name,
             "count": len(detections),
             "top_label": top.label,
             "top_confidence": top.confidence,
             "snapshot": snapshot_path,
+            "summary": summary,
         }
 
-    def _append_log(self, timestamp, detections, snapshot_path: str) -> None:
+    def _append_log(self, timestamp, camera_name: str, detections, snapshot_path: str) -> None:
         with open(self.log_path, "a", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             for det in detections:
                 writer.writerow(
-                    [timestamp.isoformat(), det.label, f"{det.confidence:.4f}", det.box, snapshot_path]
+                    [
+                        timestamp.isoformat(),
+                        camera_name,
+                        det.label,
+                        f"{det.confidence:.4f}",
+                        det.box,
+                        snapshot_path,
+                    ]
                 )
