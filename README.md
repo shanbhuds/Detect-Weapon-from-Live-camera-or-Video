@@ -44,18 +44,27 @@ weapon_detector/
   ai_summary.py     Human-readable incident summary for alerts — offline template by
                     default, upgraded to an LLM (OpenAI/Anthropic) if configured
   cameras.py        Multi-camera ("smart camera") manager: one model, many RTSP/ONVIF/
-                    USB camera threads, auto-reconnect, live grid compositing
+                    USB camera threads, auto-reconnect, live grid compositing,
+                    check_camera_connection() for a "test before you save" UX
+  onvif_discovery.py  WS-Discovery network scan to auto-find ONVIF CCTV cameras/NVRs,
+                    plus an optional full ONVIF stream-URI lookup
+  recording.py      ClipRecorder — pre/post-event .mp4 recording (video evidence,
+                    not just a snapshot), one instance per camera
   overlay.py        Bounding-box drawing, FPS meter, alert banner
   cli.py            Real-time desktop app for a single camera (OpenCV window)
 multi_camera_app.py Real-time desktop app for many cameras at once (grid view)
+discover_cameras.py CLI: scan the local network for ONVIF cameras, print a
+                    ready-to-paste cameras: YAML block
 streamlit_app.py    Real-time web dashboard: live browser webcam, multi-camera grid,
-                    video/image upload, notification settings + test-alert button
+                    camera management UI (add/test/discover), video/image upload,
+                    notification settings + test-alert button
 download_weights.py One-time fetch of the trained .weights file
 config.yaml         Default runtime configuration (cameras, thresholds, alert toggles)
 cameras.yaml.example  Example multi-camera / RTSP URL configuration
 .env.example        Every notification/AI secret this app understands
 tests/              pytest suite covering config, tracker, alerts, notifications,
-                    ai_summary, detector, cameras, video stream (43 tests)
+                    ai_summary, detector, cameras, onvif_discovery, recording,
+                    video stream (60 tests)
 ```
 
 ## Quickstart
@@ -83,28 +92,55 @@ python multi_camera_app.py --config config.yaml
 Desktop app controls: `q` to quit, `p` to pause/resume, `s` to save a manual
 snapshot.
 
-## Smart camera integration
+## CCTV / smart camera integration
 
-Point the system at real IP/CCTV cameras instead of (or alongside) a webcam
-by adding them under `cameras:` in `config.yaml` — see
-[`cameras.yaml.example`](cameras.yaml.example) for the full format and common
-RTSP URL patterns (Hikvision, Dahua, Reolink, generic ONVIF):
+Point the system at real CCTV/IP cameras instead of (or alongside) a webcam.
+There are three ways to add one:
 
-```yaml
-cameras:
-  - name: "Front Entrance"
-    source: "rtsp://admin:password@192.168.1.50:554/Streaming/Channels/101"
-    location: "Main entrance"
-  - name: "Parking Lot"
-    source: "rtsp://admin:password@192.168.1.51:554/Streaming/Channels/101"
-```
+1. **UI (easiest)** — in the Streamlit dashboard, open **"Manage cameras"**:
+   fill in the camera's IP/credentials/stream path (or paste a raw RTSP/HTTP
+   URL), click **"Test connection"** to confirm it actually connects and
+   preview a frame before saving, then **"Save camera"** — it's written into
+   `config.yaml` for you, no YAML editing required.
+2. **Auto-discovery** — if this app runs on the same network as your
+   cameras/NVR (most CCTV setups; not a typical cloud VM), run:
+
+   ```bash
+   python discover_cameras.py                       # find ONVIF cameras via WS-Discovery
+   python discover_cameras.py --username admin --password secret  # also fetch each RTSP stream URI
+   ```
+
+   or use **"Discover ONVIF cameras on this network"** in the "Manage
+   cameras" page. It prints a ready-to-paste `cameras:` YAML block.
+3. **Manual YAML** — add entries directly under `cameras:` in `config.yaml`;
+   see [`cameras.yaml.example`](cameras.yaml.example) for the full format and
+   common RTSP URL patterns by brand (Hikvision, Dahua, Reolink, generic
+   ONVIF), and `weapon_detector.cameras.build_rtsp_url()` to construct one
+   without hand-rolling credential escaping:
+
+   ```yaml
+   cameras:
+     - name: "Front Entrance"
+       source: "rtsp://admin:password@192.168.1.50:554/Streaming/Channels/101"
+       location: "Main entrance"
+     - name: "Parking Lot"
+       source: "rtsp://admin:password@192.168.1.51:554/Streaming/Channels/101"
+   ```
 
 Then run `python multi_camera_app.py` or pick **"Smart cameras (multi)"** in
 the Streamlit dashboard. A single loaded model serves every camera
-concurrently (each camera gets its own thread and auto-reconnects if the
-stream drops), and alerts are labeled with whichever camera saw the weapon.
-`weapon_detector.cameras.build_rtsp_url()` helps construct RTSP URLs without
-hand-rolling credential escaping.
+concurrently (each camera gets its own thread, is safe to run inference on
+concurrently, and auto-reconnects if the stream drops), and alerts are
+labeled with whichever camera saw the weapon.
+
+### Video evidence (event clip recording)
+
+CCTV review usually needs more than a single JPEG. Set `record_clips: true`
+in `config.yaml` (or pass `--record-clips` to `weapon_detector.cli`) to also
+save a short `.mp4` per alert — a rolling few seconds *before* the weapon was
+confirmed plus a few seconds *after* — under `data/clips/`. Tune
+`clip_pre_seconds` / `clip_post_seconds` to taste. This runs entirely
+in-process (no extra service), one recorder per camera.
 
 ## Alerts: email, SMS, and a physical alarm
 
@@ -166,6 +202,8 @@ Key options:
   falls back to the single `source` field when empty.
 - `ai_incident_summary` — write alert text with an LLM when configured,
   otherwise use the built-in offline template.
+- `record_clips` / `clip_pre_seconds` / `clip_post_seconds` / `clip_dir` —
+  save a short pre/post-event `.mp4` per alert (CCTV-style video evidence).
 
 ## Model
 
@@ -186,10 +224,11 @@ python download_weights.py   # a few tests are skipped without this
 pytest -v
 ```
 
-43 tests cover config resolution, streak confirmation, alert cooldown/logging,
+60 tests cover config resolution, streak confirmation, alert cooldown/logging,
 notification channels (email/SMS/alarm — using mocked/local servers, never
 real credentials or network calls), AI-summary fallback behavior, the
-detector (including a regression test for the legacy box-scaling bug), the
+detector (including a regression test for the legacy box-scaling bug),
+ONVIF WS-Discovery message building/parsing, event clip recording, the
 threaded video reader, and multi-camera concurrency (including a regression
 test ensuring a single shared model stays correct when driven by multiple
 camera threads at once — `cv2.dnn.Net` is not thread-safe by default, which

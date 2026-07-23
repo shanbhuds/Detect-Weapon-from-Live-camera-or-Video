@@ -56,6 +56,12 @@ class AppConfig:
     log_path: str = str(REPO_ROOT / "data" / "logs" / "detections.csv")
     consecutive_frames_to_confirm: int = 2  # Reduces false-positive flicker.
 
+    # --- CCTV event clip recording (video evidence, not just a snapshot) ---
+    record_clips: bool = False
+    clip_dir: str = str(REPO_ROOT / "data" / "clips")
+    clip_pre_seconds: float = 3.0
+    clip_post_seconds: float = 5.0
+
     # --- Notifications ---
     # Only non-secret settings live here (this file is committed to git).
     # Credentials (SMTP_USERNAME/PASSWORD, TWILIO_*, etc.) are read straight
@@ -107,6 +113,7 @@ class AppConfig:
             "sound_path",
             "snapshot_dir",
             "log_path",
+            "clip_dir",
         ):
             expanded = Path(os.path.expanduser(data[key]))
             data[key] = str(expanded if expanded.is_absolute() else (REPO_ROOT / expanded).resolve())

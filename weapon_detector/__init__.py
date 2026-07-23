@@ -11,7 +11,16 @@ from .detector import Detection, WeaponDetector
 from .video_stream import VideoStream
 from .alerts import AlertManager
 from .notifications import AlarmNotifier, EmailNotifier, NotificationCenter, SmsNotifier
-from .cameras import CameraConfig, CameraWorker, MultiCameraManager, build_rtsp_url
+from .cameras import (
+    CameraConfig,
+    CameraWorker,
+    ConnectionTestResult,
+    MultiCameraManager,
+    build_rtsp_url,
+    check_camera_connection,
+)
+from .onvif_discovery import OnvifDevice, discover_onvif_devices, get_stream_uri
+from .recording import ClipRecorder
 
 __all__ = [
     "AppConfig",
@@ -26,8 +35,14 @@ __all__ = [
     "SmsNotifier",
     "CameraConfig",
     "CameraWorker",
+    "ConnectionTestResult",
     "MultiCameraManager",
     "build_rtsp_url",
+    "check_camera_connection",
+    "OnvifDevice",
+    "discover_onvif_devices",
+    "get_stream_uri",
+    "ClipRecorder",
 ]
 
 __version__ = "1.0.0"

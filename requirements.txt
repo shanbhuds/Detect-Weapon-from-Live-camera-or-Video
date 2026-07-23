@@ -23,3 +23,9 @@ pytest>=8.0
 # --- Optional: AI-generated incident summaries (pick one, or neither) ---
 # openai>=1.0
 # anthropic>=0.34
+
+# --- Optional: full ONVIF stream-URI lookup for discovered CCTV cameras ---
+# Basic WS-Discovery (finding cameras on the network) needs no extra
+# dependency; this is only needed for get_stream_uri()'s automatic RTSP URL
+# lookup via discover_cameras.py --username/--password.
+# onvif-zeep>=0.2.12
