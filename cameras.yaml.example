@@ -20,19 +20,58 @@
 # committed anywhere shared - reference an environment variable instead by
 # building the source with build_rtsp_url() in a small script, or store this
 # file itself outside version control.
+#
+# Each camera always watches for weapons. Adding a `zones:` list to a camera
+# additionally watches for zone-based use cases *specific to that camera's
+# field of view* - illegal parking, restricted-area intrusion/loitering,
+# overcrowding, or a fully custom object+zone rule. See config.yaml for the
+# full field reference, or use the Streamlit "Manage cameras" page to add
+# zones visually instead of guessing polygon coordinates by hand.
 
 cameras:
   - name: "Front Entrance"
     source: "rtsp://admin:password@192.168.1.50:554/Streaming/Channels/101"
     location: "Main entrance"
     enabled: true
+    zones:
+      - name: "Staff-Only Corridor"
+        use_case: "restricted_area"
+        polygon: [[0.55, 0.0], [1.0, 0.0], [1.0, 0.6], [0.55, 0.6]]
+        classes: ["person"]
+        mode: "dwell"
+        dwell_seconds: 3.0
 
   - name: "Parking Lot"
     source: "rtsp://admin:password@192.168.1.51:554/Streaming/Channels/101"
     location: "Parking lot"
     enabled: true
+    zones:
+      - name: "Fire Lane - No Parking"
+        use_case: "illegal_parking"
+        polygon: [[0.1, 0.5], [0.9, 0.5], [0.9, 0.95], [0.1, 0.95]]
+        classes: ["car", "truck", "bus", "motorbike"]
+        mode: "dwell"
+        dwell_seconds: 20.0
+
+  - name: "Main Lobby"
+    source: "rtsp://admin:password@192.168.1.52:554/Streaming/Channels/101"
+    location: "Reception / lobby"
+    enabled: true
+    zones:
+      - name: "Lobby Capacity"
+        use_case: "overcrowding"
+        polygon: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        classes: ["person"]
+        mode: "count"
+        count_threshold: 12
 
   - name: "Demo (sample video)"
-    source: "sample_media/pistol.mp4"
+    source: "sample_media/cctv.mp4" # has cars, bicycles, and a person - good for testing zones
     location: "N/A - local test clip"
     enabled: true
+    zones:
+      - name: "Demo No-Parking Zone"
+        use_case: "illegal_parking"
+        polygon: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        mode: "dwell"
+        dwell_seconds: 5.0

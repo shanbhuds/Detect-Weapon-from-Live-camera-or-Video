@@ -13,14 +13,20 @@ from weapon_detector.cameras import (
     check_camera_connection,
 )
 from weapon_detector.config import load_config
-from weapon_detector.detector import WeaponDetector
+from weapon_detector.detector import ObjectDetector, WeaponDetector
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_VIDEO = REPO_ROOT / "sample_media" / "pistol.mp4"
 SAMPLE_VIDEO_2 = REPO_ROOT / "sample_media" / "ak47.mp4"
+SAMPLE_CCTV_VIDEO = REPO_ROOT / "sample_media" / "cctv.mp4"  # has cars, bicycles, and a person
 WEIGHTS_PATH = REPO_ROOT / "models" / "yolov3_training_2000.weights"
+OBJECT_WEIGHTS_PATH = REPO_ROOT / "models" / "yolov3-tiny.weights"
 requires_sample = pytest.mark.skipif(not SAMPLE_VIDEO.exists(), reason="Sample video not present.")
 requires_weights = pytest.mark.skipif(not WEIGHTS_PATH.exists(), reason="Model weights not downloaded.")
+requires_object_model = pytest.mark.skipif(
+    not (OBJECT_WEIGHTS_PATH.exists() and SAMPLE_CCTV_VIDEO.exists()),
+    reason="Object detector weights or CCTV sample video not downloaded.",
+)
 
 
 class StubDetector:
@@ -181,6 +187,58 @@ def test_camera_connection_fails_fast_for_a_missing_file():
     result = check_camera_connection("this_file_definitely_does_not_exist.mp4", timeout=5.0)
     assert result.ok is False
     assert result.error
+
+
+@requires_object_model
+def test_camera_worker_raises_a_zone_incident_using_the_real_object_detector(alerts):
+    """End-to-end: a restricted-area zone covering the whole frame should
+    fire once a person has been continuously detected for `dwell_seconds`,
+    using the real general-purpose object detector (no weapon involved)."""
+    cfg = load_config()
+    object_detector = ObjectDetector.from_config(cfg)
+
+    camera = CameraConfig(
+        name="Lobby Cam",
+        source=str(SAMPLE_CCTV_VIDEO),
+        zones=[
+            {
+                "name": "Restricted Area",
+                "use_case": "restricted_area",
+                "polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                "mode": "dwell",
+                "dwell_seconds": 0.3,
+            }
+        ],
+    )
+    worker = CameraWorker(
+        camera,
+        StubDetector(),  # No real weapon model needed for this test.
+        alerts,
+        resize_width=480,
+        object_detector=object_detector,
+    )
+    worker.start()
+    try:
+        for _ in range(100):
+            if worker.state.last_incident_type is not None:
+                break
+            time.sleep(0.1)
+        assert worker.state.last_incident_type == "Restricted Area Intrusion"
+    finally:
+        worker.stop()
+
+
+def test_camera_worker_without_object_detector_skips_zones_gracefully(alerts):
+    camera = CameraConfig(
+        name="No Object Model",
+        source="0",
+        zones=[{"name": "Z", "use_case": "restricted_area", "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}],
+    )
+    # No object_detector passed - should log a warning and simply not evaluate zones, never raise.
+    worker = CameraWorker(camera, StubDetector(), alerts)
+    assert worker.incident_engine is not None
+    assert worker.object_detector is None
+    worker.stop()
 
 
 def test_multi_camera_manager_skips_disabled_cameras(alerts):

@@ -41,6 +41,27 @@ class AppConfig:
     nms_threshold: float = 0.4
     use_cuda: bool = True  # Automatically falls back to CPU if unavailable.
 
+    # --- General-purpose object detector (person/vehicle/...) ---
+    # Powers the zone-based use cases below (illegal parking, restricted-area
+    # intrusion/loitering, overcrowding, custom). Separate model from the
+    # weapon detector above; only loaded if at least one zone is configured.
+    # Get it with `python download_weights.py --object-detector`.
+    object_weights_path: str = str(REPO_ROOT / "models" / "yolov3-tiny.weights")
+    object_config_path: str = str(REPO_ROOT / "models" / "yolov3-tiny.cfg")
+    object_classes_path: str = str(REPO_ROOT / "models" / "coco.names")
+    object_classes: List[str] = field(default_factory=list)  # non-empty overrides object_classes_path
+    object_input_size: int = 416
+    object_confidence_threshold: float = 0.5
+    object_nms_threshold: float = 0.4
+
+    # --- Zone-based incident use cases ---
+    # Each zone: {name, use_case, polygon: [[x,y], ...] (normalized 0-1),
+    # classes: [...], mode: "dwell"|"count", dwell_seconds, count_threshold}.
+    # See weapon_detector.incidents and cameras.yaml.example. Used directly
+    # in single-camera mode; per-camera zones (under `cameras:`) take
+    # precedence when `cameras` is non-empty.
+    zones: List[Dict[str, Any]] = field(default_factory=list)
+
     # --- Video source ---
     source: str = "0"  # "0" for default webcam, path/URL otherwise.
     resize_width: int = 640
@@ -93,10 +114,19 @@ class AppConfig:
                     "source": cam["source"],
                     "location": cam.get("location", ""),
                     "enabled": cam.get("enabled", True),
+                    "zones": cam.get("zones", []),
                 }
                 for i, cam in enumerate(self.cameras)
             ]
-        return [{"name": "Camera 1", "source": self.source, "location": "", "enabled": True}]
+        return [
+            {
+                "name": "Camera 1",
+                "source": self.source,
+                "location": "",
+                "enabled": True,
+                "zones": self.zones,
+            }
+        ]
 
     def resolved(self) -> "AppConfig":
         """Return a copy with all paths made absolute/expanded.
@@ -114,6 +144,9 @@ class AppConfig:
             "snapshot_dir",
             "log_path",
             "clip_dir",
+            "object_weights_path",
+            "object_config_path",
+            "object_classes_path",
         ):
             expanded = Path(os.path.expanduser(data[key]))
             data[key] = str(expanded if expanded.is_absolute() else (REPO_ROOT / expanded).resolve())

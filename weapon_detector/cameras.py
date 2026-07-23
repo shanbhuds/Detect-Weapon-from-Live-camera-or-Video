@@ -23,7 +23,8 @@ import imutils
 import numpy as np
 
 from .alerts import AlertManager
-from .detector import Detection, WeaponDetector
+from .detector import Detection, ObjectDetector, WeaponDetector
+from .incidents import IncidentEngine
 from .overlay import FPSMeter, draw_detections, draw_hud
 from .recording import ClipRecorder, estimate_fps
 from .tracker import StreakConfirmer
@@ -107,6 +108,7 @@ class CameraConfig:
     source: str
     location: str = ""
     enabled: bool = True
+    zones: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -120,6 +122,8 @@ class CameraState:
     last_detections: List[Detection] = field(default_factory=list)
     last_alert_at: Optional[str] = None
     last_clip_path: Optional[str] = None
+    last_incident_type: Optional[str] = None
+    use_cases: List[str] = field(default_factory=list)
     error: Optional[str] = None
 
 
@@ -143,6 +147,7 @@ class CameraWorker:
         clip_dir: str = "data/clips",
         clip_pre_seconds: float = 3.0,
         clip_post_seconds: float = 5.0,
+        object_detector: Optional[ObjectDetector] = None,
     ) -> None:
         self.camera = camera
         self.detector = detector
@@ -160,6 +165,17 @@ class CameraWorker:
             if record_clips
             else None
         )
+
+        self.incident_engine = IncidentEngine.from_zone_dicts(camera.zones) if camera.zones else None
+        self.object_detector = object_detector
+        if self.incident_engine and not self.incident_engine.is_empty and self.object_detector is None:
+            logger.warning(
+                "Camera '%s' has zones configured but no object_detector was provided; "
+                "zone-based use cases (illegal parking, restricted area, overcrowding, ...) "
+                "will be skipped for this camera.",
+                camera.name,
+            )
+        self.state.use_cases = [z.use_case for z in (self.incident_engine.zones if self.incident_engine else [])]
 
         self._queue_size = queue_size
         self._stream: Optional[VideoStream] = None
@@ -222,10 +238,36 @@ class CameraWorker:
                     if alert_info:
                         alert_active_until = time.time() + 2.5
                         self.state.last_alert_at = alert_info["timestamp"]
+                        self.state.last_incident_type = alert_info["incident_type"]
                     if self.recorder is not None:
                         clip_path = self.recorder.trigger(self.camera.name)
                         if clip_path:
                             self.state.last_clip_path = clip_path
+
+                if self.incident_engine is not None and self.object_detector is not None:
+                    self.incident_engine.draw_zones(frame)
+                    if frame_idx % self.process_every_n_frames == 0:
+                        object_detections = self.object_detector.detect_classes(
+                            frame, self.incident_engine.watched_classes
+                        )
+                        for incident in self.incident_engine.evaluate(
+                            object_detections, frame.shape[1], frame.shape[0]
+                        ):
+                            draw_detections(frame, incident.detections, self.object_detector)
+                            alert_info = self.alerts.notify(
+                                frame,
+                                incident.detections,
+                                camera_name=self.camera.name,
+                                incident_type=incident.label,
+                            )
+                            if alert_info:
+                                alert_active_until = time.time() + 2.5
+                                self.state.last_alert_at = alert_info["timestamp"]
+                                self.state.last_incident_type = alert_info["incident_type"]
+                            if self.recorder is not None:
+                                clip_path = self.recorder.trigger(self.camera.name)
+                                if clip_path:
+                                    self.state.last_clip_path = clip_path
 
                 draw_hud(frame, self.fps_meter.tick(), time.time() < alert_active_until, show_fps=True)
 
@@ -250,11 +292,19 @@ class CameraWorker:
 class MultiCameraManager:
     """Owns and supervises one :class:`CameraWorker` per configured camera."""
 
-    def __init__(self, cameras: List[CameraConfig], detector: WeaponDetector, alerts: AlertManager, **worker_kwargs) -> None:
+    def __init__(
+        self,
+        cameras: List[CameraConfig],
+        detector: WeaponDetector,
+        alerts: AlertManager,
+        object_detector: Optional[ObjectDetector] = None,
+        **worker_kwargs,
+    ) -> None:
         self.detector = detector
         self.alerts = alerts
+        self.object_detector = object_detector
         self.workers: Dict[str, CameraWorker] = {
-            cam.name: CameraWorker(cam, detector, alerts, **worker_kwargs)
+            cam.name: CameraWorker(cam, detector, alerts, object_detector=object_detector, **worker_kwargs)
             for cam in cameras
             if cam.enabled
         }
@@ -264,10 +314,24 @@ class MultiCameraManager:
         detector = detector or WeaponDetector.from_config(cfg)
         alerts = alerts or AlertManager.from_config(cfg)
         cameras = [CameraConfig(**cam) for cam in cfg.camera_list()]
+
+        object_detector = None
+        if any(cam.zones for cam in cameras):
+            try:
+                object_detector = ObjectDetector.from_config(cfg)
+            except Exception as exc:
+                logger.warning(
+                    "Zones are configured but the object detector could not be loaded (%s). "
+                    "Run `python download_weights.py --object-detector`. Zone-based use cases "
+                    "will be skipped.",
+                    exc,
+                )
+
         return cls(
             cameras,
             detector,
             alerts,
+            object_detector=object_detector,
             resize_width=cfg.resize_width,
             process_every_n_frames=cfg.process_every_n_frames,
             consecutive_frames_to_confirm=cfg.consecutive_frames_to_confirm,
