@@ -20,6 +20,7 @@ scripts shared the same set of bugs, all fixed here:
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Sequence, Tuple
@@ -71,6 +72,12 @@ class WeaponDetector:
         self.nms_threshold = nms_threshold
         self.net = self._load_network(weights_path, config_path, use_cuda)
         self.output_layers = self.net.getUnconnectedOutLayersNames()
+        # cv2.dnn.Net is not thread-safe: calling setInput()/forward() on the
+        # same Net concurrently (e.g. one shared model serving several
+        # smart-camera worker threads in weapon_detector.cameras) corrupts
+        # results in ways that don't raise until much later (garbage boxes,
+        # wrong dtypes). Serialize inference with a lock instead.
+        self._inference_lock = threading.Lock()
         rng = np.random.default_rng(42)
         self.colors = rng.integers(0, 255, size=(len(self.classes), 3)).tolist()
 
@@ -146,8 +153,9 @@ class WeaponDetector:
             swapRB=True,
             crop=False,
         )
-        self.net.setInput(blob)
-        outputs = self.net.forward(self.output_layers)
+        with self._inference_lock:
+            self.net.setInput(blob)
+            outputs = self.net.forward(self.output_layers)
 
         boxes: List[List[int]] = []
         confidences: List[float] = []
