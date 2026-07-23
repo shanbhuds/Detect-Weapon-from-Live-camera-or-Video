@@ -5,10 +5,24 @@ also ran YOLO inference and rendered the UI. On a live camera/RTSP source
 this causes frames to queue up inside OpenCV's internal buffer, so by the
 time a frame is displayed it can be seconds old ("real-time" in name only).
 
-``VideoStream`` grabs frames on a dedicated background thread and always
-exposes the *most recent* frame, so inference/display always work on fresh
-data and slow inference no longer stalls frame acquisition.
-"""
+    ``VideoStream`` grabs frames on a dedicated background thread and always
+    exposes the *most recent* frame, so inference/display always work on fresh
+    data and slow inference no longer stalls frame acquisition.
+
+    For **live** sources (webcam index or a network stream URL), the
+    background thread decodes as fast as the source allows and the queue
+    drops stale frames once full, so the consumer is always looking at
+    (approximately) real time, never a growing backlog.
+
+    For **video files**, decoding is typically much faster than real-time
+    playback; without special handling, the background thread would race
+    through the *entire* file in well under a second and (via the same
+    "drop the stale frame" logic meant for live sources) the consumer would
+    only ever see the last handful of frames - silently skipping over
+    virtually the whole file. So for files, frames are never dropped: `put()`
+    blocks (applying backpressure) until the consumer keeps up, guaranteeing
+    every single frame is delivered, at whatever pace the consumer processes.
+    """
 
 from __future__ import annotations
 
@@ -32,6 +46,16 @@ def _coerce_source(source: Union[str, int]):
     return source
 
 
+def _is_finite_source(source: Union[str, int]) -> bool:
+    """A "finite" source (a video file) has a real end and every frame
+    matters; a webcam index or a network stream URL (rtsp://, http://, ...)
+    is "infinite" - it never truly ends and only the freshest frame matters.
+    """
+    if isinstance(source, int):
+        return False
+    return "://" not in source
+
+
 class VideoStream:
     """Background-threaded ``cv2.VideoCapture`` reader.
 
@@ -50,6 +74,7 @@ class VideoStream:
         reconnect_delay: float = 2.0,
     ) -> None:
         self.source = _coerce_source(source)
+        self.is_finite = _is_finite_source(self.source)
         self.reconnect = reconnect
         self.reconnect_delay = reconnect_delay
         self._queue: "queue.Queue" = queue.Queue(maxsize=max(1, queue_size))
@@ -86,10 +111,9 @@ class VideoStream:
 
             ok, frame = self._cap.read()
             if not ok:
-                is_file = isinstance(self.source, str)
-                if is_file:
+                if self.is_finite:
                     # End of a video file: signal completion, don't spin.
-                    self._queue.put(None)
+                    self._put_respecting_stop(None)
                     break
                 if self.reconnect:
                     logger.warning("Lost connection to %s, retrying...", self.source)
@@ -99,12 +123,31 @@ class VideoStream:
                     continue
                 break
 
-            if self._queue.full():
-                try:
-                    self._queue.get_nowait()  # Drop the stale frame, keep it fresh.
-                except queue.Empty:
-                    pass
-            self._queue.put(frame)
+            if self.is_finite:
+                # Never skip frames from a file - block (with backpressure)
+                # until the consumer has room, so every frame gets delivered.
+                if not self._put_respecting_stop(frame):
+                    break
+            else:
+                if self._queue.full():
+                    try:
+                        self._queue.get_nowait()  # Drop the stale frame, keep it fresh.
+                    except queue.Empty:
+                        pass
+                self._queue.put(frame)
+
+    def _put_respecting_stop(self, item) -> bool:
+        """Blocking ``put`` that periodically checks the stop flag, so
+        ``.stop()`` can still cleanly join this thread even if the queue is
+        full and nothing is consuming it anymore (e.g. the caller stopped
+        reading before a file finished)."""
+        while not self._stopped.is_set():
+            try:
+                self._queue.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def read(self, timeout: float = 5.0):
         """Return the next frame, or ``None`` once the source is exhausted."""

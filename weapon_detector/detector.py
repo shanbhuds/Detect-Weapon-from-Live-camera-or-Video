@@ -1,4 +1,4 @@
-"""YOLOv3-based weapon detector built on top of OpenCV's DNN module.
+"""YOLO-based object detection built on top of OpenCV's DNN module.
 
 This replaces ~10 near-duplicate copies of the same detection loop that used
 to be scattered across the repository (``app.py``, ``app_6_10_22.py``,
@@ -15,6 +15,14 @@ scripts shared the same set of bugs, all fixed here:
 * No confidence/NMS thresholds were configurable, and models were reloaded
   from disk on every run with no validation, silently crashing with a cryptic
   OpenCV error if the weights file was missing.
+
+:class:`YoloDetector` is deliberately model-agnostic: it works with any
+Darknet-format YOLO network OpenCV's ``cv2.dnn`` can load. :class:`WeaponDetector`
+and :class:`ObjectDetector` are thin, config-aware subclasses - the former
+for the custom-trained single-class weapon model, the latter for a
+general-purpose COCO model (person/car/truck/...) used to power the
+zone-based use cases (illegal parking, restricted-area intrusion,
+overcrowding, ...) in :mod:`weapon_detector.incidents`.
 """
 
 from __future__ import annotations
@@ -48,13 +56,14 @@ class Detection:
         x, y, w, h = self.box
         return x, y, x + w, y + h
 
+    @property
+    def center(self) -> Tuple[int, int]:
+        x, y, w, h = self.box
+        return x + w // 2, y + h // 2
 
-class WeaponDetector:
-    """Thin, robust wrapper around a Darknet YOLOv3 model loaded via OpenCV.
 
-    Parameters mirror :class:`weapon_detector.config.AppConfig` so the class
-    can be constructed either directly or via ``WeaponDetector.from_config``.
-    """
+class YoloDetector:
+    """Thin, robust wrapper around a Darknet YOLO model loaded via OpenCV."""
 
     def __init__(
         self,
@@ -79,19 +88,7 @@ class WeaponDetector:
         # wrong dtypes). Serialize inference with a lock instead.
         self._inference_lock = threading.Lock()
         rng = np.random.default_rng(42)
-        self.colors = rng.integers(0, 255, size=(len(self.classes), 3)).tolist()
-
-    @classmethod
-    def from_config(cls, cfg) -> "WeaponDetector":
-        return cls(
-            weights_path=cfg.weights_path,
-            config_path=cfg.config_path,
-            classes=cfg.classes,
-            input_size=cfg.input_size,
-            confidence_threshold=cfg.confidence_threshold,
-            nms_threshold=cfg.nms_threshold,
-            use_cuda=cfg.use_cuda,
-        )
+        self.colors = rng.integers(0, 255, size=(max(1, len(self.classes)), 3)).tolist()
 
     @staticmethod
     def _load_network(weights_path: str, config_path: str, use_cuda: bool):
@@ -99,10 +96,7 @@ class WeaponDetector:
         config_file = Path(config_path)
 
         if not config_file.exists():
-            raise ModelLoadError(
-                f"YOLO config file not found: {config_file}. It should ship "
-                "with the repository (yolov3_testing.cfg)."
-            )
+            raise ModelLoadError(f"YOLO config file not found: {config_file}.")
         if not weights_file.exists():
             raise ModelLoadError(
                 f"YOLO weights file not found: {weights_file}.\n"
@@ -127,14 +121,14 @@ class WeaponDetector:
         if cuda_available:
             net.setPreferableBackend(cv2.dnn.DNN_BACKEND_CUDA)
             net.setPreferableTarget(cv2.dnn.DNN_TARGET_CUDA)
-            logger.info("Using CUDA backend for inference.")
+            logger.info("Using CUDA backend for inference (%s).", weights_file.name)
         else:
             net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
             net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
             if use_cuda:
-                logger.info("CUDA not available in this OpenCV build; using CPU backend.")
+                logger.info("CUDA not available in this OpenCV build; using CPU backend (%s).", weights_file.name)
             else:
-                logger.info("Using CPU backend for inference.")
+                logger.info("Using CPU backend for inference (%s).", weights_file.name)
 
         return net
 
@@ -199,9 +193,66 @@ class WeaponDetector:
 
         return detections
 
+    def detect_classes(self, frame: np.ndarray, wanted: Sequence[str]) -> List[Detection]:
+        """Convenience wrapper: run detect() and keep only the given class labels."""
+        wanted_set = set(wanted)
+        return [d for d in self.detect(frame) if d.label in wanted_set]
+
     def color_for(self, label: str) -> Tuple[int, int, int]:
         try:
             idx = self.classes.index(label)
         except ValueError:
             idx = 0
         return tuple(self.colors[idx % len(self.colors)])
+
+
+class WeaponDetector(YoloDetector):
+    """YOLO detector configured for the custom-trained single-class weapon model."""
+
+    @classmethod
+    def from_config(cls, cfg) -> "WeaponDetector":
+        return cls(
+            weights_path=cfg.weights_path,
+            config_path=cfg.config_path,
+            classes=cfg.classes,
+            input_size=cfg.input_size,
+            confidence_threshold=cfg.confidence_threshold,
+            nms_threshold=cfg.nms_threshold,
+            use_cuda=cfg.use_cuda,
+        )
+
+
+class ObjectDetector(YoloDetector):
+    """General-purpose COCO-class detector (person/car/truck/bus/...).
+
+    Powers the zone-based use cases in :mod:`weapon_detector.incidents`
+    (illegal parking, restricted-area intrusion/loitering, overcrowding,
+    and any custom object+zone rule) - a completely separate model from the
+    weapon detector, loaded independently so weapon detection keeps working
+    even if this one is never configured or its weights aren't downloaded.
+    """
+
+    @classmethod
+    def from_config(cls, cfg) -> "ObjectDetector":
+        classes = cfg.object_classes or _load_class_names(cfg.object_classes_path)
+        return cls(
+            weights_path=cfg.object_weights_path,
+            config_path=cfg.object_config_path,
+            classes=classes,
+            input_size=cfg.object_input_size,
+            confidence_threshold=cfg.object_confidence_threshold,
+            nms_threshold=cfg.object_nms_threshold,
+            use_cuda=cfg.use_cuda,
+        )
+
+
+def _load_class_names(path: str) -> List[str]:
+    names_file = Path(path)
+    if not names_file.exists():
+        raise ModelLoadError(
+            f"Class names file not found: {names_file}.\n"
+            "Run `python download_weights.py --object-detector` first, or "
+            "point object_classes_path at your own class list."
+        )
+    with open(names_file, "r", encoding="utf-8") as fh:
+        return [line.strip() for line in fh if line.strip()]
