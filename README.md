@@ -94,7 +94,8 @@ cameras.yaml.example  Example multi-camera config with a zone for each use case
 .env.example        Every notification/AI secret this app understands
 tests/              pytest suite covering config, tracker, alerts, notifications,
                     ai_summary, detector (both models), incidents (zone engine),
-                    cameras, onvif_discovery, recording, video stream (98 tests)
+                    cameras, onvif_discovery, recording, video stream,
+                    download_weights (108 tests)
 ```
 
 ## Quickstart
@@ -124,6 +125,15 @@ python multi_camera_app.py --config config.yaml
 
 Desktop app controls: `q` to quit, `p` to pause/resume, `s` to save a manual
 snapshot.
+
+**Seeing `SSLCertVerificationError: self-signed certificate in certificate
+chain` when downloading?** You're behind a corporate proxy/VPN (Zscaler,
+Netskope, Fortinet, etc.) that intercepts HTTPS with its own certificate,
+which Python doesn't trust by default even though your browser does. Fix
+it properly with `pip install pip-system-certs` (makes Python trust what
+your OS already trusts) and re-run, or add `--insecure` to the
+`download_weights.py` command as a quick (less secure) workaround. See
+`python download_weights.py --help` for details.
 
 ## CCTV / smart camera integration
 
@@ -334,7 +344,7 @@ python download_weights.py --all   # a few tests are skipped without this
 pytest -v
 ```
 
-98 tests cover config resolution, streak confirmation, alert cooldown/logging
+108 tests cover config resolution, streak confirmation, alert cooldown/logging
 (including independent cooldowns per incident type), notification channels
 (email/SMS/alarm — using mocked/local servers, never real credentials or
 network calls), AI-summary fallback behavior, both detectors (including a
@@ -342,10 +352,12 @@ regression test for the legacy box-scaling bug), the zone/rule engine
 (dwell and count modes, re-arming, polygon containment), ONVIF WS-Discovery
 message building/parsing, event clip recording, the threaded video reader
 (including a regression test ensuring file sources deliver every frame
-instead of racing ahead and dropping most of them), and multi-camera
-concurrency (including a regression test ensuring a single shared model
-stays correct when driven by multiple camera threads at once —
-`cv2.dnn.Net` is not thread-safe by default, which is exactly the kind of
+instead of racing ahead and dropping most of them), the weights-download
+script (SSL-error detection, `--insecure` flag wiring - see the
+troubleshooting note above), and multi-camera concurrency (including a
+regression test ensuring a single shared model stays correct when driven
+by multiple camera threads at once — `cv2.dnn.Net` is not thread-safe by
+default, which is exactly the kind of
 bug that only shows up under real multi-camera load).
 
 ## Responsible use
